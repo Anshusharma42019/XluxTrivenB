@@ -1332,7 +1332,7 @@ export const getOrdersWithFollowUps = catchAsync(async (req, res) => {
   const delivered = await Order.find(query)
     .populate({
       path: 'lead_id',
-      select: 'createdBy assignedTo department status phone address name',
+      select: 'createdBy assignedTo department status phone address name payment_method online_paid_amount transaction_id revenue price',
       populate: [
         { path: 'createdBy', select: 'name role' },
         { path: 'assignedTo', select: 'name role' }
@@ -1408,10 +1408,40 @@ export const getOrdersWithFollowUps = catchAsync(async (req, res) => {
   }
 
   const leadIds = enriched.map(o => o.lead_id?._id || o.lead_id).filter(Boolean);
-  const allOrdersForLeads = await Order.find({ lead_id: { $in: leadIds } })
-    .select('_id lead_id createdAt')
-    .sort({ createdAt: 1 })
-    .lean();
+  const cleanPhones = enriched
+    .map(o => String(o.billing_phone || '').replace(/\D/g, '').slice(-10))
+    .filter(p => p.length === 10);
+  const uniquePhones = [...new Set(cleanPhones)];
+  const phoneVariants = uniquePhones.flatMap(p => [p, `+91${p}`, `91${p}`, `0${p}`]);
+
+  const Verification = (await import('../verification/verification.model.js')).default;
+  const [allOrdersForLeads, verifications] = await Promise.all([
+    Order.find({ lead_id: { $in: leadIds } })
+      .select('_id lead_id createdAt')
+      .sort({ createdAt: 1 })
+      .lean(),
+    (leadIds.length > 0 || uniquePhones.length > 0)
+      ? Verification.find({
+          $or: [
+            ...(leadIds.length > 0 ? [{ lead: { $in: leadIds } }] : []),
+            ...(uniquePhones.length > 0 ? [{ phone: { $in: phoneVariants } }] : [])
+          ]
+        }).select('lead phone price payment_method online_paid_amount transaction_id').sort({ createdAt: -1 }).lean()
+      : []
+  ]);
+
+  const verifMap = {};
+  const verifPhoneMap = {};
+  for (const v of verifications) {
+    if (v.lead) {
+      const lId = String(v.lead);
+      if (!verifMap[lId]) verifMap[lId] = v;
+    }
+    if (v.phone) {
+      const rawP = String(v.phone).replace(/\D/g, '').slice(-10);
+      if (rawP && !verifPhoneMap[rawP]) verifPhoneMap[rawP] = v;
+    }
+  }
 
   const seqMap = {};
   const leadOrderCount = {};
@@ -1424,6 +1454,22 @@ export const getOrdersWithFollowUps = catchAsync(async (req, res) => {
 
   enriched.forEach(o => {
     o.kit_number = seqMap[String(o._id)] || 1;
+    const lId = o.lead_id?._id ? String(o.lead_id._id) : (o.lead_id ? String(o.lead_id) : null);
+    const leadObj = o.lead_id && typeof o.lead_id === 'object' ? o.lead_id : null;
+    const rawP = String(o.billing_phone || '').replace(/\D/g, '').slice(-10);
+    const verif = (lId ? verifMap[lId] : null) || verifPhoneMap[rawP] || null;
+
+    const paymentMethod = verif?.payment_method || leadObj?.payment_method || o.payment_method || 'cod';
+    const onlinePaidAmount = Number(verif?.online_paid_amount ?? leadObj?.online_paid_amount ?? o.online_paid_amount ?? 0);
+    const orderPrice = Number(verif?.price ?? leadObj?.revenue ?? leadObj?.price ?? o.order_price ?? (onlinePaidAmount > 0 ? ((o.sub_total || 0) + onlinePaidAmount) : (o.sub_total || 0)));
+    const remainingCod = paymentMethod === 'partial' ? Math.max(0, orderPrice - onlinePaidAmount) : (paymentMethod === 'prepaid' ? 0 : (o.sub_total || orderPrice));
+    const transactionId = verif?.transaction_id || leadObj?.transaction_id || o.transaction_id || '';
+
+    o.payment_method = paymentMethod;
+    o.online_paid_amount = onlinePaidAmount;
+    o.order_price = orderPrice;
+    o.remaining_cod = remainingCod;
+    o.transaction_id = transactionId;
   });
   res.json(new ApiResponse(200, enriched, 'Orders with follow-ups fetched'));
 });
@@ -1524,10 +1570,40 @@ export const getCompletedFollowUps = catchAsync(async (req, res) => {
   });
 
   const leadIds = enriched.map(o => o.lead_id?._id || o.lead_id).filter(Boolean);
-  const allOrdersForLeads = await Order.find({ lead_id: { $in: leadIds } })
-    .select('_id lead_id createdAt')
-    .sort({ createdAt: 1 })
-    .lean();
+  const cleanPhones = enriched
+    .map(o => String(o.billing_phone || '').replace(/\D/g, '').slice(-10))
+    .filter(p => p.length === 10);
+  const uniquePhones = [...new Set(cleanPhones)];
+  const phoneVariants = uniquePhones.flatMap(p => [p, `+91${p}`, `91${p}`, `0${p}`]);
+
+  const Verification = (await import('../verification/verification.model.js')).default;
+  const [allOrdersForLeads, verifications] = await Promise.all([
+    Order.find({ lead_id: { $in: leadIds } })
+      .select('_id lead_id createdAt')
+      .sort({ createdAt: 1 })
+      .lean(),
+    (leadIds.length > 0 || uniquePhones.length > 0)
+      ? Verification.find({
+          $or: [
+            ...(leadIds.length > 0 ? [{ lead: { $in: leadIds } }] : []),
+            ...(uniquePhones.length > 0 ? [{ phone: { $in: phoneVariants } }] : [])
+          ]
+        }).select('lead phone price payment_method online_paid_amount transaction_id').sort({ createdAt: -1 }).lean()
+      : []
+  ]);
+
+  const verifMap = {};
+  const verifPhoneMap = {};
+  for (const v of verifications) {
+    if (v.lead) {
+      const lId = String(v.lead);
+      if (!verifMap[lId]) verifMap[lId] = v;
+    }
+    if (v.phone) {
+      const rawP = String(v.phone).replace(/\D/g, '').slice(-10);
+      if (rawP && !verifPhoneMap[rawP]) verifPhoneMap[rawP] = v;
+    }
+  }
 
   const seqMap = {};
   const leadOrderCount = {};
@@ -1540,6 +1616,22 @@ export const getCompletedFollowUps = catchAsync(async (req, res) => {
 
   enriched.forEach(o => {
     o.kit_number = seqMap[String(o._id)] || 1;
+    const lId = o.lead_id?._id ? String(o.lead_id._id) : (o.lead_id ? String(o.lead_id) : null);
+    const leadObj = o.lead_id && typeof o.lead_id === 'object' ? o.lead_id : null;
+    const rawP = String(o.billing_phone || '').replace(/\D/g, '').slice(-10);
+    const verif = (lId ? verifMap[lId] : null) || verifPhoneMap[rawP] || null;
+
+    const paymentMethod = verif?.payment_method || leadObj?.payment_method || o.payment_method || 'cod';
+    const onlinePaidAmount = Number(verif?.online_paid_amount ?? leadObj?.online_paid_amount ?? o.online_paid_amount ?? 0);
+    const orderPrice = Number(verif?.price ?? leadObj?.revenue ?? leadObj?.price ?? o.order_price ?? (onlinePaidAmount > 0 ? ((o.sub_total || 0) + onlinePaidAmount) : (o.sub_total || 0)));
+    const remainingCod = paymentMethod === 'partial' ? Math.max(0, orderPrice - onlinePaidAmount) : (paymentMethod === 'prepaid' ? 0 : (o.sub_total || orderPrice));
+    const transactionId = verif?.transaction_id || leadObj?.transaction_id || o.transaction_id || '';
+
+    o.payment_method = paymentMethod;
+    o.online_paid_amount = onlinePaidAmount;
+    o.order_price = orderPrice;
+    o.remaining_cod = remainingCod;
+    o.transaction_id = transactionId;
   });
 
   res.json(new ApiResponse(200, { data: enriched, total, page: Number(page), per_page: Number(per_page) }, 'Completed follow-ups fetched'));

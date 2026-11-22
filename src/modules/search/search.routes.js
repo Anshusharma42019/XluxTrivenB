@@ -249,8 +249,57 @@ router.get('/', auth('admin', 'manager', 'sales', 'support', 'logistics'), catch
     
     let awb_code = record.awb_code || '';
     let courier_name = record.courier_name || '';
-    let payment_method = record.payment_method || '';
-    let sub_total = record.sub_total || '';
+
+    // Calculate payment details strictly per record — NEVER leak re-order / re-verification values into earlier orders!
+    const isOrderType = ['order', 'shipmaxx'].includes(type);
+
+    let payment_method = 'cod';
+    let online_paid_amount = 0;
+    let order_price = 0;
+    let remaining_cod = 0;
+    let transaction_id = '';
+    let sub_total = 0;
+
+    if (isOrderType) {
+      // For orders: strictly use the order document's own payment fields!
+      payment_method = (record.payment_method || 'cod').toLowerCase();
+      online_paid_amount = Number(record.online_paid_amount || 0);
+      sub_total = Number(record.sub_total ?? record.amount ?? 0);
+      order_price = Number(record.order_price || (online_paid_amount > 0 ? (sub_total + online_paid_amount) : sub_total));
+      if (payment_method === 'prepaid') {
+        remaining_cod = 0;
+        online_paid_amount = online_paid_amount || order_price;
+      } else if (payment_method === 'partial') {
+        remaining_cod = record.remaining_cod != null ? Number(record.remaining_cod) : Math.max(0, order_price - online_paid_amount);
+      } else {
+        payment_method = 'cod';
+        online_paid_amount = 0;
+        remaining_cod = sub_total || order_price;
+      }
+      transaction_id = record.transaction_id || '';
+    } else {
+      // For stage records: Verification, Ready to Shipment, Task, Lead
+      // Each stage record must use its OWN payment/price values
+      payment_method = (record.payment_method || 'cod').toLowerCase();
+      online_paid_amount = Number(record.online_paid_amount || 0);
+      order_price = Number(record.price || record.order_price || record.revenue || 0);
+      if (!order_price && record.lead && typeof record.lead === 'object') {
+        order_price = Number(record.lead.price || record.lead.revenue || 0);
+      }
+      sub_total = order_price;
+      if (payment_method === 'prepaid') {
+        remaining_cod = 0;
+        online_paid_amount = online_paid_amount || order_price;
+      } else if (payment_method === 'partial' || online_paid_amount > 0) {
+        payment_method = 'partial';
+        remaining_cod = record.remaining_cod != null ? Number(record.remaining_cod) : Math.max(0, order_price - online_paid_amount);
+      } else {
+        payment_method = 'cod';
+        online_paid_amount = 0;
+        remaining_cod = order_price;
+      }
+      transaction_id = record.transaction_id || '';
+    }
 
     let staffName = null;
     let staffRole = null;
@@ -286,6 +335,10 @@ router.get('/', auth('admin', 'manager', 'sales', 'support', 'logistics'), catch
       awb_code,
       courier_name,
       payment_method,
+      online_paid_amount,
+      order_price,
+      remaining_cod,
+      transaction_id,
       sub_total,
       kit_number: record.kit_number || 1,
       order_id: record.order_id || null,
@@ -509,6 +562,15 @@ router.get('/', auth('admin', 'manager', 'sales', 'support', 'logistics'), catch
 
     const recentAssigned = history.find(r => r.assignedTo);
     latestStatus.assignedTo = latestStatus.assignedTo || (recentAssigned ? recentAssigned.assignedTo : null);
+
+    const recentPayment = history.find(r => r.payment_method || r.online_paid_amount > 0 || r.order_price > 0 || r.sub_total > 0);
+    if (recentPayment) {
+      latestStatus.payment_method = latestStatus.payment_method || recentPayment.payment_method || '';
+      latestStatus.order_price = latestStatus.order_price || recentPayment.order_price || recentPayment.sub_total || 0;
+      latestStatus.online_paid_amount = latestStatus.online_paid_amount ?? recentPayment.online_paid_amount ?? 0;
+      latestStatus.remaining_cod = latestStatus.remaining_cod ?? recentPayment.remaining_cod ?? (Math.max(0, (latestStatus.order_price || 0) - (latestStatus.online_paid_amount || 0)));
+      latestStatus.transaction_id = latestStatus.transaction_id || recentPayment.transaction_id || '';
+    }
 
     return {
       customerName: group.customerName,
@@ -871,11 +933,139 @@ router.get('/', auth('admin', 'manager', 'sales', 'support', 'logistics'), catch
     };
   };
 
+  // ── Compute Kit-by-Kit Lifecycle & Payment Breakdown ──
+  const computeKits = (group) => {
+    const history = group.history || [];
+
+    // 1. Shipment/Delivery orders (Shiprocket / Shipmaxx) sorted ascending by createdAt
+    const shipmentOrders = history
+      .filter(r => ['shipmaxx'].includes(r.type) || (r.type === 'order' && !['Verified Orders', 'Pending Orders', 'On Hold'].includes(r.module)))
+      .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+
+    // 2. Pre-shipment stages (Verification, Ready to Shipment, Task) sorted ascending
+    const stageRecords = history
+      .filter(r => ['verification', 'rts'].includes(r.type) || (r.type === 'task' && ['verification', 'ready_to_shipment', 'dispatch'].includes(r.status)))
+      .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+
+    const kits = [];
+
+    // Map existing orders
+    shipmentOrders.forEach((ord, idx) => {
+      const kitNum = idx + 1;
+      ord.kit_number = kitNum;
+
+      const pm = (ord.payment_method || '').toLowerCase();
+      const onlinePaid = Number(ord.online_paid_amount || 0);
+      const orderPrice = Number(ord.order_price || ord.price || ord.sub_total || 0);
+      const remainingCod = ord.remaining_cod != null ? Number(ord.remaining_cod) : (pm === 'prepaid' ? 0 : Math.max(0, orderPrice - onlinePaid));
+      const isDelivered = ord.status?.toUpperCase() === 'DELIVERED';
+
+      kits.push({
+        kit_number: kitNum,
+        label: kitNum === 1 ? 'Kit 1 (1st Order)' : `Kit ${kitNum} (Reorder)`,
+        type: ord.type,
+        status: ord.status || 'NEW',
+        module: ord.module,
+        link: ord.link,
+        date: ord.delivered_at || ord.updatedAt || ord.createdAt,
+        dateLabel: isDelivered ? 'Delivered' : 'Updated',
+        awb_code: ord.awb_code || '',
+        courier_name: ord.courier_name || '',
+        assignedTo: ord.assignedTo || '',
+        assignedRole: ord.assignedRole || '',
+        medicine: ord.problem || '',
+        payment_method: ord.payment_method || (onlinePaid > 0 ? 'partial' : 'cod'),
+        order_price: orderPrice,
+        online_paid_amount: onlinePaid,
+        remaining_cod: remainingCod,
+        transaction_id: ord.transaction_id || '',
+        sub_total: ord.sub_total || orderPrice,
+        isDelivered,
+        isInProgress: false,
+      });
+    });
+
+    // Check if there are active stages created after the last order
+    const lastOrderTime = shipmentOrders.length > 0 ? new Date(shipmentOrders[shipmentOrders.length - 1].createdAt).getTime() : 0;
+    const newerStages = stageRecords.filter(s => new Date(s.createdAt).getTime() > lastOrderTime);
+
+    if (newerStages.length > 0) {
+      // Find the most recent active stage (e.g. Verification or RTS)
+      newerStages.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+      const activeStage = newerStages[0];
+      const nextKitNum = shipmentOrders.length + 1;
+
+      const pm = (activeStage.payment_method || '').toLowerCase();
+      const onlinePaid = Number(activeStage.online_paid_amount || 0);
+      const orderPrice = Number(activeStage.order_price || activeStage.price || activeStage.sub_total || 0);
+      const remainingCod = activeStage.remaining_cod != null ? Number(activeStage.remaining_cod) : (pm === 'prepaid' ? 0 : Math.max(0, orderPrice - onlinePaid));
+
+      kits.push({
+        kit_number: nextKitNum,
+        label: nextKitNum === 1 ? 'Kit 1 (1st Order)' : `Kit ${nextKitNum} (Reorder In-Progress)`,
+        type: activeStage.type,
+        status: activeStage.status || 'Pending',
+        module: activeStage.module,
+        link: activeStage.link,
+        date: activeStage.updatedAt || activeStage.createdAt,
+        dateLabel: activeStage.module || 'In Verification',
+        awb_code: activeStage.awb_code || '',
+        courier_name: activeStage.courier_name || '',
+        assignedTo: activeStage.assignedTo || '',
+        assignedRole: activeStage.assignedRole || '',
+        medicine: activeStage.problem || '',
+        payment_method: activeStage.payment_method || (onlinePaid > 0 ? 'partial' : 'cod'),
+        order_price: orderPrice,
+        online_paid_amount: onlinePaid,
+        remaining_cod: remainingCod,
+        transaction_id: activeStage.transaction_id || '',
+        sub_total: orderPrice,
+        isDelivered: false,
+        isInProgress: true,
+      });
+    } else if (kits.length === 0 && history.length > 0) {
+      // If no orders and no newer stages, take the latest record
+      const rec = history[0];
+      const pm = (rec.payment_method || '').toLowerCase();
+      const onlinePaid = Number(rec.online_paid_amount || 0);
+      const orderPrice = Number(rec.order_price || rec.price || rec.sub_total || 0);
+      const remainingCod = rec.remaining_cod != null ? Number(rec.remaining_cod) : (pm === 'prepaid' ? 0 : Math.max(0, orderPrice - onlinePaid));
+
+      kits.push({
+        kit_number: 1,
+        label: 'Kit 1 (1st Order)',
+        type: rec.type,
+        status: rec.status || 'Unknown',
+        module: rec.module,
+        link: rec.link,
+        date: rec.delivered_at || rec.updatedAt || rec.createdAt,
+        dateLabel: rec.status?.toUpperCase() === 'DELIVERED' ? 'Delivered' : 'Updated',
+        awb_code: rec.awb_code || '',
+        courier_name: rec.courier_name || '',
+        assignedTo: rec.assignedTo || '',
+        assignedRole: rec.assignedRole || '',
+        medicine: rec.problem || '',
+        payment_method: rec.payment_method || (onlinePaid > 0 ? 'partial' : 'cod'),
+        order_price: orderPrice,
+        online_paid_amount: onlinePaid,
+        remaining_cod: remainingCod,
+        transaction_id: rec.transaction_id || '',
+        sub_total: orderPrice,
+        isDelivered: rec.status?.toUpperCase() === 'DELIVERED',
+        isInProgress: rec.status?.toUpperCase() !== 'DELIVERED',
+      });
+    }
+
+    kits.sort((a, b) => a.kit_number - b.kit_number);
+    return kits;
+  };
+
   for (const group of outputResults) {
     try {
       group.orderJourney = computeOrderJourney(group);
+      group.kits = computeKits(group);
     } catch (ojErr) {
-      console.error('[Search] computeOrderJourney error:', ojErr.message);
+      console.error('[Search] computeOrderJourney/computeKits error:', ojErr.message);
     }
   }
 

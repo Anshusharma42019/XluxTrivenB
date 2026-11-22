@@ -2863,7 +2863,7 @@ export const getOrdersWithFollowUps = catchAsync(async (req, res) => {
       };
 
       const delivered = await Order.find(query)
-        .select('_id order_id awb_code courier_name status delivery_attempt billing_customer_name billing_phone billing_email billing_address billing_city billing_state billing_pincode order_items payment_method sub_total lead_id created_by support_staff status_updated_at delivered_at createdAt problem notes comments followup_done sent_to_verification interakt_reply_text interakt_reply_at interakt_reply_read next_follow_up auto_followups_set department')
+        .select('_id order_id awb_code courier_name status delivery_attempt billing_customer_name billing_phone billing_email billing_address billing_city billing_state billing_pincode order_items payment_method sub_total lead_id created_by support_staff status_updated_at delivered_at createdAt problem notes comments followup_done sent_to_verification interakt_reply_text interakt_reply_at interakt_reply_read next_follow_up auto_followups_set department verification_id online_paid_amount transaction_id order_price')
         .lean();
 
       if (!delivered || delivered.length === 0) {
@@ -2912,12 +2912,17 @@ export const getOrdersWithFollowUps = catchAsync(async (req, res) => {
           .select('order_id followup_number scheduled_date followup_date completed completed_at relief_percentage notes note auto_message_sent staff')
           .sort({ followup_number: 1 }).lean(),
         leadIds.length > 0
-          ? Lead.find({ _id: { $in: leadIds } }).select('_id phone problem assignedTo createdBy status note').lean()
+          ? Lead.find({ _id: { $in: leadIds } }).select('_id phone problem assignedTo createdBy status note payment_method online_paid_amount transaction_id revenue price').lean()
           : [],
         Order.find({ platform: 'shipmaxx', status: { $in: ['DELIVERED', 'delivered', 'DEL', 'del'] }, billing_phone: { $in: phoneVariants } })
           .select('_id billing_phone delivered_at status_updated_at createdAt').lean(),
-        leadIds.length > 0
-          ? Verification.find({ lead: { $in: leadIds } }).select('lead problem notes createdAt').sort({ createdAt: -1 }).lean()
+        (leadIds.length > 0 || uniquePhones.length > 0)
+          ? Verification.find({
+              $or: [
+                ...(leadIds.length > 0 ? [{ lead: { $in: leadIds } }] : []),
+                ...(uniquePhones.length > 0 ? [{ phone: { $in: phoneVariants } }] : [])
+              ]
+            }).select('lead phone problem notes price payment_method online_paid_amount transaction_id createdAt').sort({ createdAt: -1 }).lean()
           : []
       ]);
 
@@ -2932,9 +2937,16 @@ export const getOrdersWithFollowUps = catchAsync(async (req, res) => {
       for (const l of leads) leadMap[String(l._id)] = l;
 
       const verifMap = {};
+      const verifPhoneMap = {};
       for (const v of verifications) {
-        const lId = String(v.lead);
-        if (!verifMap[lId]) verifMap[lId] = v;
+        if (v.lead) {
+          const lId = String(v.lead);
+          if (!verifMap[lId]) verifMap[lId] = v;
+        }
+        if (v.phone) {
+          const rawP = String(v.phone).replace(/\D/g, '').slice(-10);
+          if (rawP && !verifPhoneMap[rawP]) verifPhoneMap[rawP] = v;
+        }
       }
 
       const phoneHistory = {};
@@ -2966,7 +2978,8 @@ export const getOrdersWithFollowUps = catchAsync(async (req, res) => {
       const enriched = delivered.map(o => {
         const lId = o.lead_id ? String(o.lead_id) : null;
         const leadObj = lId ? leadMap[lId] : null;
-        const verif = lId ? verifMap[lId] : null;
+        const rawPhone = String(o.billing_phone || '').replace(/\D/g, '').slice(-10);
+        const verif = (lId ? verifMap[lId] : null) || verifPhoneMap[rawPhone] || null;
         const createdByUser = o.created_by ? userMap[String(o.created_by)] : null;
         const orderSupport = o.support_staff ? userMap[String(o.support_staff)] || null : null;
         const dept = o.department || detectOrderDepartment(o);
@@ -2985,6 +2998,12 @@ export const getOrdersWithFollowUps = catchAsync(async (req, res) => {
           staff: fu.staff ? userMap[String(fu.staff)] || fu.staff : (orderSupport || null)
         }));
 
+        const paymentMethod = verif?.payment_method || leadObj?.payment_method || o.payment_method || 'cod';
+        const onlinePaidAmount = Number(verif?.online_paid_amount ?? leadObj?.online_paid_amount ?? o.online_paid_amount ?? 0);
+        const orderPrice = Number(verif?.price ?? leadObj?.revenue ?? leadObj?.price ?? o.order_price ?? (onlinePaidAmount > 0 ? ((o.sub_total || o.amount || 0) + onlinePaidAmount) : (o.sub_total || o.amount || 0)));
+        const remainingCod = paymentMethod === 'partial' ? Math.max(0, orderPrice - onlinePaidAmount) : (paymentMethod === 'prepaid' ? 0 : (o.sub_total || orderPrice));
+        const transactionId = verif?.transaction_id || leadObj?.transaction_id || o.transaction_id || '';
+
         return {
           ...o,
           department: dept,
@@ -2994,7 +3013,12 @@ export const getOrdersWithFollowUps = catchAsync(async (req, res) => {
           followups: mappedFollowups,
           verification_problem: verif?.problem || '',
           verification_notes: (verif?.notes || []).map(n => n.text).join('\n') || '',
-          kit_number: kitMap[String(o._id)] || 1
+          kit_number: kitMap[String(o._id)] || 1,
+          payment_method: paymentMethod,
+          online_paid_amount: onlinePaidAmount,
+          order_price: orderPrice,
+          remaining_cod: remainingCod,
+          transaction_id: transactionId,
         };
       });
 
@@ -3291,23 +3315,52 @@ export const getOrderActivity = catchAsync(async (req, res) => {
 
 export const updateOrderContact = catchAsync(async (req, res) => {
   const { id } = req.params;
-  const allowed = ['billing_phone', 'billing_city', 'billing_state', 'billing_pincode', 'billing_address'];
+  const allowed = [
+    'billing_phone', 'billing_city', 'billing_state', 'billing_pincode', 'billing_address',
+    'payment_method', 'online_paid_amount', 'order_price', 'remaining_cod', 'transaction_id'
+  ];
   const update = {};
   for (const key of allowed) {
-    if (req.body[key] !== undefined) update[key] = String(req.body[key]).trim();
+    if (req.body[key] !== undefined) {
+      if (['online_paid_amount', 'order_price', 'remaining_cod'].includes(key)) {
+        update[key] = Number(req.body[key]) || 0;
+      } else {
+        update[key] = String(req.body[key]).trim();
+      }
+    }
   }
   if (!Object.keys(update).length) return res.status(400).json(new ApiResponse(400, null, 'No valid fields'));
   const orderDoc = await Order.updateWithTransaction({ _id: id, platform: 'shipmaxx' }, { $set: update }, { returnDocument: 'after' });
   if (!orderDoc) return res.status(404).json(new ApiResponse(404, null, 'Order not found'));
 
-  if (orderDoc.lead_id) {
-    const leadUpdate = {};
-    if (update.billing_phone) leadUpdate.phone = update.billing_phone;
-    if (update.billing_city) leadUpdate.cityVillage = update.billing_city;
-    if (update.billing_state) leadUpdate.state = update.billing_state;
-    if (update.billing_pincode) leadUpdate.pincode = update.billing_pincode;
-    if (update.billing_address) leadUpdate.address = update.billing_address;
-    if (Object.keys(leadUpdate).length) await Lead.findByIdAndUpdate(orderDoc.lead_id, { $set: leadUpdate });
+  const leadUpdate = {};
+  if (update.billing_phone) leadUpdate.phone = update.billing_phone;
+  if (update.billing_city) leadUpdate.cityVillage = update.billing_city;
+  if (update.billing_state) leadUpdate.state = update.billing_state;
+  if (update.billing_pincode) leadUpdate.pincode = update.billing_pincode;
+  if (update.billing_address) leadUpdate.address = update.billing_address;
+  if (update.payment_method) leadUpdate.payment_method = update.payment_method;
+  if (update.online_paid_amount !== undefined) leadUpdate.online_paid_amount = update.online_paid_amount;
+  if (update.transaction_id !== undefined) leadUpdate.transaction_id = update.transaction_id;
+  if (update.order_price !== undefined) leadUpdate.price = update.order_price;
+
+  if (orderDoc.lead_id && Object.keys(leadUpdate).length) {
+    await Lead.findByIdAndUpdate(orderDoc.lead_id, { $set: leadUpdate });
+  }
+
+  // Also sync Verification if found by lead or phone
+  const verifFilter = [];
+  if (orderDoc.lead_id) verifFilter.push({ lead: orderDoc.lead_id });
+  if (orderDoc.billing_phone) verifFilter.push({ phone: orderDoc.billing_phone });
+  if (verifFilter.length > 0) {
+    const verifUpdate = {};
+    if (update.payment_method) verifUpdate.payment_method = update.payment_method;
+    if (update.online_paid_amount !== undefined) verifUpdate.online_paid_amount = update.online_paid_amount;
+    if (update.transaction_id !== undefined) verifUpdate.transaction_id = update.transaction_id;
+    if (update.order_price !== undefined) verifUpdate.price = update.order_price;
+    if (Object.keys(verifUpdate).length) {
+      await Verification.updateMany({ $or: verifFilter }, { $set: verifUpdate });
+    }
   }
 
   // Create a selected object to match previous .select().lean() behavior
@@ -3318,7 +3371,7 @@ export const updateOrderContact = catchAsync(async (req, res) => {
   }
 
   invalidateFollowupCache();
-  res.json(new ApiResponse(200, selectedOrder, 'Contact updated'));
+  res.json(new ApiResponse(200, selectedOrder, 'Contact and payment updated'));
 });
 
 export const updateDeliveredDate = catchAsync(async (req, res) => {

@@ -41,6 +41,9 @@ const taskSchema = new mongoose.Schema(
     otherProblems: { type: String },
     problemDuration: { type: String },
     price: { type: Number },
+    payment_method: { type: String, enum: ['cod', 'prepaid', 'partial'], default: 'cod' },
+    online_paid_amount: { type: Number, default: 0 },
+    transaction_id: { type: String, trim: true },
     notes: [{
       text: { type: String, required: true },
       createdAt: { type: Date, default: Date.now },

@@ -94,12 +94,12 @@ router.get('/', auth('admin', 'manager', 'sales', 'support', 'staff'), departmen
         .populate('verifiedBy', 'name email')
         .populate({
           path: 'lead',
-          select: 'name phone status address houseNo cityVillage cityVillageType postOffice landmark district state pincode problem department createdBy pending_reorder_source notes',
+          select: 'name phone status address houseNo cityVillage cityVillageType postOffice landmark district state pincode problem department createdBy pending_reorder_source notes payment_method online_paid_amount transaction_id',
           populate: { path: 'createdBy', select: 'name role' }
         })
         .populate({
           path: 'task',
-          select: 'department createdBy notes',
+          select: 'department createdBy notes payment_method online_paid_amount transaction_id',
           populate: { path: 'createdBy', select: 'name role' }
         })
         .sort({ createdAt: -1 })
@@ -429,6 +429,9 @@ router.post('/repair', auth('admin', 'manager', 'sales', 'support', 'staff'), de
               age: record.age, weight: record.weight, height: record.height,
               otherProblems: record.otherProblems, problemDuration: record.problemDuration,
               price: record.price,
+              payment_method: record.payment_method || 'cod',
+              online_paid_amount: record.online_paid_amount || 0,
+              transaction_id: record.transaction_id || '',
               cityVillageType: record.cityVillageType, cityVillage: record.cityVillage,
               houseNo: record.houseNo, postOffice: record.postOffice,
               district: record.district, landmark: record.landmark,
@@ -486,12 +489,12 @@ router.get('/on-hold', auth('admin', 'manager', 'sales', 'support', 'staff'), de
       .populate('verifiedBy', 'name email')
       .populate({
         path: 'lead',
-        select: 'name phone status onHoldReason onHoldUntil address houseNo cityVillage cityVillageType postOffice landmark district state pincode problem createdBy pending_reorder_source notes',
+        select: 'name phone status onHoldReason onHoldUntil address houseNo cityVillage cityVillageType postOffice landmark district state pincode problem createdBy pending_reorder_source notes payment_method online_paid_amount transaction_id',
         populate: { path: 'createdBy', select: 'name role' }
       })
       .populate({
         path: 'task',
-        select: 'department createdBy notes',
+        select: 'department createdBy notes payment_method online_paid_amount transaction_id',
       })
       .sort({ onHoldUntil: -1 })
       .lean();
@@ -728,6 +731,9 @@ router.patch('/:id', auth('admin', 'manager', 'sales', 'support', 'staff'), depa
         ...(update.problemDuration !== undefined && { problemDuration: update.problemDuration }),
         ...(update.department !== undefined && { department: update.department }),
         ...(update.price !== undefined && { revenue: update.price }),
+        ...(update.payment_method !== undefined && { payment_method: update.payment_method }),
+        ...(update.online_paid_amount !== undefined && { online_paid_amount: update.online_paid_amount }),
+        ...(update.transaction_id !== undefined && { transaction_id: update.transaction_id }),
       };
       await Lead.findByIdAndUpdate(targetLeadId, { $set: leadUpdates }).catch(() => {});
 
@@ -1015,6 +1021,9 @@ router.patch('/:id', auth('admin', 'manager', 'sales', 'support', 'staff'), depa
               age: record.age, weight: record.weight, height: record.height,
               otherProblems: record.otherProblems, problemDuration: record.problemDuration,
               price: record.price,
+              payment_method: record.payment_method || 'cod',
+              online_paid_amount: record.online_paid_amount || 0,
+              transaction_id: record.transaction_id || '',
               cityVillageType: record.cityVillageType, cityVillage: record.cityVillage,
               houseNo: record.houseNo, postOffice: record.postOffice,
               district: record.district, landmark: record.landmark,

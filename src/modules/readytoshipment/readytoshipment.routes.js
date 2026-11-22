@@ -348,9 +348,9 @@ router.get('/', auth('admin', 'manager', 'sales', 'logistics'), departmentFilter
         .populate('assignedTo', 'name email')
         .populate({
           path: 'lead',
-          select: 'name phone status pending_reorder_source'
+          select: 'name phone status pending_reorder_source payment_method online_paid_amount transaction_id'
         })
-        .populate('task', 'department')
+        .populate('task', 'department payment_method online_paid_amount transaction_id')
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
