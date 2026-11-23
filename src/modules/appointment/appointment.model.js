@@ -27,6 +27,8 @@ const appointmentSchema = new mongoose.Schema(
       enum: ['new', 'old'],
       default: 'new',
     },
+    age: { type: Number },
+    weight: { type: Number },
     problem: { type: String, trim: true },
     address: { type: String, trim: true },
     houseNo: { type: String, trim: true },

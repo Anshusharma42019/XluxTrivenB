@@ -75,6 +75,71 @@ export const getAppointments = async (query) => {
     Appointment.countDocuments(filter),
   ]);
 
+  // Dynamically backfill age/weight from Verification or Lead if missing on appointment
+  const missingVitals = appointments.filter(a => !a.age || !a.weight);
+  if (missingVitals.length > 0) {
+    try {
+      const Verification = (await import('../verification/verification.model.js')).default;
+      const Lead = (await import('../lead/lead.model.js')).default;
+      
+      const phoneQueries = [];
+      missingVitals.forEach(a => {
+        if (a.phone) {
+          const raw = String(a.phone).trim();
+          const clean = raw.replace(/\D/g, '');
+          const last10 = clean.slice(-10);
+          if (last10) phoneQueries.push(last10);
+          if (clean) phoneQueries.push(clean);
+          if (raw) phoneQueries.push(raw);
+        }
+      });
+
+      if (phoneQueries.length > 0) {
+        const uniquePhones = [...new Set(phoneQueries)];
+        const [verifications, leads] = await Promise.all([
+          Verification.find({
+            $or: [
+              { phone: { $in: uniquePhones } },
+              { billing_phone: { $in: uniquePhones } }
+            ]
+          }).select('phone billing_phone age weight').sort({ createdAt: -1 }).lean(),
+          Lead.find({
+            phone: { $in: uniquePhones }
+          }).select('phone age weight').sort({ createdAt: -1 }).lean()
+        ]);
+
+        const vitalsMap = {};
+        for (const v of verifications) {
+          const p10 = String(v.phone || v.billing_phone || '').replace(/\D/g, '').slice(-10);
+          if (p10 && !vitalsMap[p10] && (v.age || v.weight)) {
+            vitalsMap[p10] = { age: v.age, weight: v.weight };
+          }
+        }
+        for (const l of leads) {
+          const p10 = String(l.phone || '').replace(/\D/g, '').slice(-10);
+          if (p10) {
+            if (!vitalsMap[p10]) {
+              vitalsMap[p10] = { age: l.age, weight: l.weight };
+            } else {
+              vitalsMap[p10].age = vitalsMap[p10].age || l.age;
+              vitalsMap[p10].weight = vitalsMap[p10].weight || l.weight;
+            }
+          }
+        }
+
+        for (const a of appointments) {
+          const p10 = String(a.phone || '').replace(/\D/g, '').slice(-10);
+          if (p10 && vitalsMap[p10]) {
+            if (!a.age && vitalsMap[p10].age) a.age = vitalsMap[p10].age;
+            if (!a.weight && vitalsMap[p10].weight) a.weight = vitalsMap[p10].weight;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('Failed to backfill appointment vitals:', err.message);
+    }
+  }
+
   return { appointments, total, totalPages: Math.ceil(total / Number(limit)) };
 };
 
@@ -83,6 +148,22 @@ export const getAppointmentById = async (id) => {
     .populate('createdBy', 'name')
     .lean();
   if (!appt) throw new ApiError(httpStatus.NOT_FOUND, 'Appointment not found');
+
+  if (!appt.age || !appt.weight) {
+    try {
+      const Verification = (await import('../verification/verification.model.js')).default;
+      const Lead = (await import('../lead/lead.model.js')).default;
+      const p10 = String(appt.phone || '').replace(/\D/g, '').slice(-10);
+      if (p10) {
+        const [v, l] = await Promise.all([
+          Verification.findOne({ phone: { $regex: p10, $options: 'i' } }).select('age weight').sort({ createdAt: -1 }).lean(),
+          Lead.findOne({ phone: { $regex: p10, $options: 'i' } }).select('age weight').sort({ createdAt: -1 }).lean(),
+        ]);
+        if (!appt.age) appt.age = v?.age || l?.age || null;
+        if (!appt.weight) appt.weight = v?.weight || l?.weight || null;
+      }
+    } catch {}
+  }
   return appt;
 };
 

@@ -2263,6 +2263,19 @@ export const searchOrderByPhone = catchAsync(async (req, res) => {
     ]
   }).populate('lead_id').sort({ createdAt: -1 }).lean();
 
+  let verification = null;
+  if (order?.verification_id) {
+    verification = await Verification.findById(order.verification_id).lean();
+  }
+  if (!verification) {
+    verification = await Verification.findOne({
+      $or: [
+        { phone: { $regex: last10, $options: 'i' } },
+        { phone: { $regex: clean, $options: 'i' } },
+      ]
+    }).sort({ createdAt: -1 }).lean();
+  }
+
   let lead = await leadService.findLeadByPhone(last10);
 
   if (!order && lead) {
@@ -2359,6 +2372,8 @@ export const searchOrderByPhone = catchAsync(async (req, res) => {
     state: finalOrder.billing_state || '',
     pincode: String(finalOrder.billing_pincode || ''),
     deliveredAt: finalOrder.delivered_at || finalOrder.createdAt || null,
+    age: verification?.age || activeLead?.age || null,
+    weight: verification?.weight || activeLead?.weight || null,
 
     // EXTRA FIELDS FOR AUTO-FILL IN FOLLOW-UP MODAL
     billing_customer_name: finalOrder.billing_customer_name || '',

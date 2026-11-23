@@ -26,6 +26,8 @@ const leadSchema = new mongoose.Schema(
     note: { type: String },
     notes: [{ text: { type: String }, createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, createdAt: { type: Date, default: Date.now }, direction: { type: String, enum: ['inbound', 'outbound'], default: 'inbound' } }],
     problem: { type: String },
+    age: { type: Number },
+    weight: { type: Number },
     type: {
       type: String,
       enum: ['general', 'ayurveda', 'panchakarma', 'consultation', 'product', 'other'],
