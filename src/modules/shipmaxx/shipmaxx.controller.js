@@ -2894,8 +2894,8 @@ export const getOrdersWithFollowUps = catchAsync(async (req, res) => {
       // Automatically balance any unassigned follow-ups across support staff by department
       distributeUnassignedFollowupsEqually().catch(err => console.error('[ShipMaxx distributeUnassignedFollowupsEqually error]:', err.message));
 
-      // Auto-advance missed/past-cycle followups to the next call stage
-      await autoAdvanceMissedFollowups().catch(err => console.error('[ShipMaxx autoAdvanceMissedFollowups error]:', err.message));
+      // Auto-advance missed/past-cycle followups to the next call stage in background
+      autoAdvanceMissedFollowups().catch(err => console.error('[ShipMaxx autoAdvanceMissedFollowups error]:', err.message));
 
       const orderStrIds = delivered.map(o => String(o._id));
       const leadIds = delivered.map(o => o.lead_id).filter(Boolean);

@@ -5,8 +5,42 @@ import User from '../user/user.model.js';
 import Attendance from '../attendance/attendance.model.js';
 import StaffTarget from './staffTarget.model.js';
 import * as smx from '../shipmaxx/shipmaxx.service.js';
+import { cache } from '../../utils/cache.js';
 
 const IST_OFFSET = 5.5 * 60 * 60 * 1000;
+let smxLiveRefreshPromise = null;
+
+const refreshLiveSmxApisInBg = async () => {
+  if (smxLiveRefreshPromise) return smxLiveRefreshPromise;
+  smxLiveRefreshPromise = (async () => {
+    try {
+      const [ndrApiRes, ofdApiRes, pickupApiRes] = await Promise.all([
+        smx.getNdrList({ limit: 100 }).catch(err => {
+          console.warn('[ShipMaxx Live NDR API Fetch Warning]:', err.message);
+          return null;
+        }),
+        smx.getShipments({ filter_by: 'status', filter: 'Out for Delivery', per_page: 100 }).catch(err => {
+          console.warn('[ShipMaxx Live OFD API Fetch Warning]:', err.message);
+          return null;
+        }),
+        smx.getShipments({ filter_by: 'status', filter: 'Out for Pickup', per_page: 60 }).catch(err => {
+          console.warn('[ShipMaxx Live Pickup API Fetch Warning]:', err.message);
+          return null;
+        })
+      ]);
+      const val = {
+        liveNdrFromApi: (ndrApiRes?.shipments && Array.isArray(ndrApiRes.shipments)) ? ndrApiRes.shipments : [],
+        liveOfdFromApi: (ofdApiRes?.data && Array.isArray(ofdApiRes.data)) ? ofdApiRes.data : [],
+        livePickupFromApi: (pickupApiRes?.data && Array.isArray(pickupApiRes.data)) ? pickupApiRes.data : []
+      };
+      cache.set('smx_live_dash_apis', val, 45, 300);
+      return val;
+    } finally {
+      smxLiveRefreshPromise = null;
+    }
+  })();
+  return smxLiveRefreshPromise;
+};
 
 export const getLogisticsDashboardStats = async ({
   preset = 'today',
@@ -119,7 +153,81 @@ export const getLogisticsDashboardStats = async ({
     return 'Delhivery';
   };
 
-  // Queries across ShipMaxx and Shiprocket
+  const todayStr = istNow.toISOString().slice(0, 10);
+  const todayStart = new Date(`${todayStr}T00:00:00.000+05:30`);
+  const todayEnd = new Date(`${todayStr}T23:59:59.999+05:30`);
+
+  const rtoDeliveredQuery = isAllTime
+    ? { status: /rto_delivered/i }
+    : { status: /rto_delivered/i, ...(startDate && endDate ? { $or: [{ status_updated_at: { $gte: startDate, $lte: endDate } }, { createdAt: { $gte: startDate, $lte: endDate } }] } : {}) };
+
+  const sixMonthsAgo = new Date();
+  sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 5);
+  sixMonthsAgo.setDate(1);
+  sixMonthsAgo.setHours(0, 0, 0, 0);
+
+  const getMonthlyBreakdown = async (model) => {
+    return model.aggregate([
+      { $match: buildCourierQuery({ createdAt: { $gte: sixMonthsAgo } }) },
+      {
+        $project: {
+          month: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
+          status: 1
+        }
+      },
+      {
+        $group: {
+          _id: { month: '$month', status: '$status' },
+          count: { $sum: 1 }
+        }
+      }
+    ]);
+  };
+
+  const currentMonthKey = `${y}-${String(m + 1).padStart(2, '0')}`;
+  const startCurrentMonth = new Date(Date.UTC(y, m, 1) - IST_OFFSET);
+
+  const fetchLiveSmxApis = async () => {
+    const cachedSmx = cache.get('smx_live_dash_apis');
+    if (cachedSmx && cachedSmx.value) {
+      if (cachedSmx.isStale) {
+        refreshLiveSmxApisInBg().catch(() => {});
+      }
+      return cachedSmx.value;
+    }
+    return refreshLiveSmxApisInBg();
+  };
+
+  const logisticsStaffPipeline = (async () => {
+    const logisticsUsers = await User.find({ role: 'logistics', isDeleted: false })
+      .select('_id name phone email role departments')
+      .lean();
+    const userIds = logisticsUsers.map(u => String(u._id));
+    const userOids = logisticsUsers.map(u => u._id);
+    const ndrNotesCol = mongoose.connection.db.collection('shipmaxxndrnotes');
+
+    const [attendanceList, targets, rawStaffComments, rawSrComments, ndrNotesToday] = await Promise.all([
+      Attendance.find({ user: { $in: userIds }, date: { $gte: todayStart, $lte: todayEnd }, isDeleted: false }).lean(),
+      StaffTarget.find({ user: { $in: userIds }, date: todayStr }).lean(),
+      ShipmaxxOrder.aggregate([
+        { $match: { 'comments.createdBy': { $in: userOids }, 'comments.createdAt': { $gte: todayStart, $lte: todayEnd } } },
+        { $unwind: '$comments' },
+        { $match: { 'comments.createdBy': { $in: userOids }, 'comments.createdAt': { $gte: todayStart, $lte: todayEnd } } },
+        { $project: { createdBy: '$comments.createdBy', section: '$comments.section', text: '$comments.text', createdAt: '$comments.createdAt' } }
+      ]),
+      ShiprocketOrder.aggregate([
+        { $match: { 'comments.createdBy': { $in: userOids }, 'comments.createdAt': { $gte: todayStart, $lte: todayEnd } } },
+        { $unwind: '$comments' },
+        { $match: { 'comments.createdBy': { $in: userOids }, 'comments.createdAt': { $gte: todayStart, $lte: todayEnd } } },
+        { $project: { createdBy: '$comments.createdBy', section: '$comments.section', text: '$comments.text', createdAt: '$comments.createdAt' } }
+      ]).catch(() => []),
+      ndrNotesCol.find({ createdBy: { $in: userOids }, createdAt: { $gte: todayStart, $lte: todayEnd } }).toArray().catch(() => [])
+    ]);
+
+    return { logisticsUsers, attendanceList, targets, rawStaffComments, rawSrComments, ndrNotesToday };
+  })();
+
+  // Queries across ShipMaxx and Shiprocket + Live APIs + Staff Stats + Monthly Breakdown ALL IN PARALLEL
   const [
     totalShipmentsSM, totalShipmentsSR,
     ofdCountSM, ofdCountSR,
@@ -134,7 +242,12 @@ export const getLogisticsDashboardStats = async ({
     pickupPendingOrdersSM, pickupPendingOrdersSR,
     allDeliveredPeriodSM, allDeliveredPeriodSR,
     ndrAggSM, ndrAggSR,
-    delAggSM, delAggSR
+    delAggSM, delAggSR,
+    liveSmxApis,
+    staffBundle,
+    rtoDeliveredSM, rtoDeliveredSR,
+    smMonthly, srMonthly,
+    curMonthDelSM, curMonthDelSR
   ] = await Promise.all([
     // Real period total shipments
     ShipmaxxOrder.countDocuments(buildCourierQuery(dateFilter)),
@@ -166,12 +279,12 @@ export const getLogisticsDashboardStats = async ({
 
     // Queue orders for table interactions
     ShipmaxxOrder.find(buildCourierQuery(ofdQuery))
-      .select('order_id awb_code courier_name status delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response')
+      .select('order_id awb_code courier_name status delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response.scans raw_response.tracking_history raw_response.activities')
       .sort({ updatedAt: -1 })
       .limit(100)
       .lean(),
     ShiprocketOrder.find(buildCourierQuery(ofdQuery))
-      .select('order_id awb_code courier_name status delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response')
+      .select('order_id awb_code courier_name status delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response.scans raw_response.tracking_history raw_response.activities')
       .sort({ updatedAt: -1 })
       .limit(100)
       .lean(),
@@ -179,7 +292,7 @@ export const getLogisticsDashboardStats = async ({
     // NDR queue: fetch actionable delivery failure cases across 1st, 2nd, and 3rd+ attempts
     Promise.all([
       ShipmaxxOrder.find(buildCourierQuery({ ...ndrQuery, $or: [{ delivery_attempt: 1 }, { delivery_attempt: { $exists: false } }, { delivery_attempt: null }] }))
-        .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response')
+        .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response.scans raw_response.tracking_history raw_response.activities')
         .sort({ updatedAt: -1 })
         .limit(100)
         .lean(),
@@ -188,7 +301,7 @@ export const getLogisticsDashboardStats = async ({
         delivery_attempt: 2,
         ...(isAllTime ? {} : activePeriodDateFilter)
       }))
-        .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response')
+        .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response.scans raw_response.tracking_history raw_response.activities')
         .sort({ updatedAt: -1 })
         .limit(100)
         .lean(),
@@ -197,7 +310,7 @@ export const getLogisticsDashboardStats = async ({
         delivery_attempt: { $gte: 3 },
         ...(isAllTime ? {} : activePeriodDateFilter)
       }))
-        .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response')
+        .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response.scans raw_response.tracking_history raw_response.activities')
         .sort({ updatedAt: -1 })
         .limit(100)
         .lean()
@@ -205,7 +318,7 @@ export const getLogisticsDashboardStats = async ({
 
     Promise.all([
       ShiprocketOrder.find(buildCourierQuery({ ...ndrQuery, $or: [{ delivery_attempt: 1 }, { delivery_attempt: { $exists: false } }, { delivery_attempt: null }] }))
-        .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response')
+        .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response.scans raw_response.tracking_history raw_response.activities')
         .sort({ updatedAt: -1 })
         .limit(100)
         .lean(),
@@ -214,7 +327,7 @@ export const getLogisticsDashboardStats = async ({
         delivery_attempt: 2,
         ...(isAllTime ? {} : activePeriodDateFilter)
       }))
-        .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response')
+        .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response.scans raw_response.tracking_history raw_response.activities')
         .sort({ updatedAt: -1 })
         .limit(100)
         .lean(),
@@ -223,7 +336,7 @@ export const getLogisticsDashboardStats = async ({
         delivery_attempt: { $gte: 3 },
         ...(isAllTime ? {} : activePeriodDateFilter)
       }))
-        .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response')
+        .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response.scans raw_response.tracking_history raw_response.activities')
         .sort({ updatedAt: -1 })
         .limit(100)
         .lean()
@@ -231,24 +344,24 @@ export const getLogisticsDashboardStats = async ({
 
     // RTO rescue queue: active in-transit return parcels
     ShipmaxxOrder.find(buildCourierQuery(rtoQuery))
-      .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response')
+      .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response.scans raw_response.tracking_history raw_response.activities')
       .sort({ updatedAt: -1 })
       .limit(100)
       .lean(),
 
     ShiprocketOrder.find(buildCourierQuery(rtoQuery))
-      .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response')
+      .select('order_id awb_code courier_name status courier_reason delivery_attempt billing_customer_name billing_phone billing_city billing_state sub_total comments createdAt updatedAt status_updated_at delivered_at raw_response.scans raw_response.tracking_history raw_response.activities')
       .sort({ updatedAt: -1 })
       .limit(100)
       .lean(),
 
     ShipmaxxOrder.find(buildCourierQuery(pickupFilter))
-      .select('order_id awb_code courier_name status billing_customer_name billing_phone billing_city sub_total createdAt updatedAt status_updated_at delivered_at raw_response')
+      .select('order_id awb_code courier_name status billing_customer_name billing_phone billing_city sub_total createdAt updatedAt status_updated_at delivered_at raw_response.scans raw_response.tracking_history raw_response.activities')
       .sort({ createdAt: 1 })
       .limit(60)
       .lean(),
     ShiprocketOrder.find(buildCourierQuery(pickupFilter))
-      .select('order_id awb_code courier_name status billing_customer_name billing_phone billing_city sub_total createdAt updatedAt status_updated_at delivered_at raw_response')
+      .select('order_id awb_code courier_name status billing_customer_name billing_phone billing_city sub_total createdAt updatedAt status_updated_at delivered_at raw_response.scans raw_response.tracking_history raw_response.activities')
       .sort({ createdAt: 1 })
       .limit(60)
       .lean(),
@@ -275,6 +388,16 @@ export const getLogisticsDashboardStats = async ({
       { $match: buildCourierQuery({ status: /^delivered$/i, ...(isAllTime ? {} : deliveredDateFilter) }) },
       { $group: { _id: '$delivery_attempt', count: { $sum: 1 } } }
     ]),
+
+    // Parallel Live ShipMaxx APIs + Logistics Staff Stats + RTO Delivered + Monthly Breakdown
+    fetchLiveSmxApis(),
+    logisticsStaffPipeline,
+    ShipmaxxOrder.countDocuments(buildCourierQuery(rtoDeliveredQuery)).catch(() => 0),
+    ShiprocketOrder.countDocuments(buildCourierQuery(rtoDeliveredQuery)).catch(() => 0),
+    getMonthlyBreakdown(ShipmaxxOrder).catch(() => []),
+    getMonthlyBreakdown(ShiprocketOrder).catch(() => []),
+    ShipmaxxOrder.countDocuments(buildCourierQuery({ status: /^delivered$/i, delivered_at: { $gte: startCurrentMonth } })).catch(() => 0),
+    ShiprocketOrder.countDocuments(buildCourierQuery({ status: /^delivered$/i, delivered_at: { $gte: startCurrentMonth } })).catch(() => 0),
   ]);
 
   let totalShipments = totalShipmentsSM + totalShipmentsSR;
@@ -388,40 +511,8 @@ export const getLogisticsDashboardStats = async ({
     };
   };
 
-  // ── ShipMaxx Real-Time Live Carrier API Integration ──────────────
-  let liveNdrFromApi = [];
-  let liveOfdFromApi = [];
-  let livePickupFromApi = [];
-
-  try {
-    // 1. Real live NDR shipments from ShipMaxx API (GET /ndr)
-    const ndrApiRes = await smx.getNdrList({ limit: 100 }).catch(() => null);
-    if (ndrApiRes?.shipments && Array.isArray(ndrApiRes.shipments) && ndrApiRes.shipments.length > 0) {
-      liveNdrFromApi = ndrApiRes.shipments;
-    }
-  } catch (err) {
-    console.warn('[ShipMaxx Live NDR API Fetch Warning]:', err.message);
-  }
-
-  try {
-    // 2. Real live OFD shipments from ShipMaxx Shipping API (GET /shipping/shipments)
-    const ofdApiRes = await smx.getShipments({ filter_by: 'status', filter: 'Out for Delivery', per_page: 100 }).catch(() => null);
-    if (ofdApiRes?.data && Array.isArray(ofdApiRes.data) && ofdApiRes.data.length > 0) {
-      liveOfdFromApi = ofdApiRes.data;
-    }
-  } catch (err) {
-    console.warn('[ShipMaxx Live OFD API Fetch Warning]:', err.message);
-  }
-
-  try {
-    // 3. Real live Pickup shipments from ShipMaxx Shipping API
-    const pickupApiRes = await smx.getShipments({ filter_by: 'status', filter: 'Out for Pickup', per_page: 60 }).catch(() => null);
-    if (pickupApiRes?.data && Array.isArray(pickupApiRes.data) && pickupApiRes.data.length > 0) {
-      livePickupFromApi = pickupApiRes.data;
-    }
-  } catch (err) {
-    console.warn('[ShipMaxx Live Pickup API Fetch Warning]:', err.message);
-  }
+  // ── ShipMaxx Real-Time Live Carrier API Integration (already fetched in parallel) ──
+  const { liveNdrFromApi = [], liveOfdFromApi = [], livePickupFromApi = [] } = liveSmxApis || {};
 
   // Matching helper for courier and date
   const matchesCourier = (cName, awb) => {
@@ -701,31 +792,9 @@ export const getLogisticsDashboardStats = async ({
   const activeAttempt2Rate = allActiveOrders.length > 0 ? Math.round((activeAttempt2 / activeTotal) * 100) : 0;
   const activeAttempt3PlusRate = allActiveOrders.length > 0 ? Math.round((activeAttempt3Plus / activeTotal) * 100) : 0;
 
-  // Logistics Staff Activity Tracking (Full IST Day)
-  const todayStr = istNow.toISOString().slice(0, 10);
-  const todayStart = new Date(`${todayStr}T00:00:00.000+05:30`);
-  const todayEnd = new Date(`${todayStr}T23:59:59.999+05:30`);
-
-  // Fetch all Logistics staff
-  const logisticsUsers = await User.find({ role: 'logistics', isDeleted: false })
-    .select('_id name phone email role departments')
-    .lean();
-
-  const userIds = logisticsUsers.map(u => String(u._id));
+  // Logistics Staff Activity Tracking (already fetched in parallel)
+  const { logisticsUsers, attendanceList, targets, rawStaffComments, rawSrComments, ndrNotesToday } = staffBundle;
   const activeStaffId = staffId && staffId !== 'all' ? String(staffId) : String(user?._id);
-
-  // Fetch attendance for logistics staff today
-  const attendanceList = await Attendance.find({
-    user: { $in: userIds },
-    date: { $gte: todayStart, $lte: todayEnd },
-    isDeleted: false
-  }).lean();
-
-  // Fetch targets
-  const targets = await StaffTarget.find({
-    user: { $in: userIds },
-    date: istNow.toISOString().slice(0, 10)
-  }).lean();
 
   const targetMap = {};
   targets.forEach(t => { targetMap[String(t.user)] = t.target || 0; });
@@ -759,58 +828,6 @@ export const getLogisticsDashboardStats = async ({
     };
   });
 
-  // Directly query all comments and actions made by logistics staff today from DB
-  const rawStaffComments = await ShipmaxxOrder.aggregate([
-    {
-      $match: {
-        'comments.createdBy': { $in: logisticsUsers.map(u => u._id) },
-        'comments.createdAt': { $gte: todayStart, $lte: todayEnd }
-      }
-    },
-    { $unwind: '$comments' },
-    {
-      $match: {
-        'comments.createdBy': { $in: logisticsUsers.map(u => u._id) },
-        'comments.createdAt': { $gte: todayStart, $lte: todayEnd }
-      }
-    },
-    {
-      $project: {
-        createdBy: '$comments.createdBy',
-        section: '$comments.section',
-        text: '$comments.text',
-        createdAt: '$comments.createdAt'
-      }
-    }
-  ]);
-
-  let rawSrComments = [];
-  try {
-    rawSrComments = await ShiprocketOrder.aggregate([
-      {
-        $match: {
-          'comments.createdBy': { $in: logisticsUsers.map(u => u._id) },
-          'comments.createdAt': { $gte: todayStart, $lte: todayEnd }
-        }
-      },
-      { $unwind: '$comments' },
-      {
-        $match: {
-          'comments.createdBy': { $in: logisticsUsers.map(u => u._id) },
-          'comments.createdAt': { $gte: todayStart, $lte: todayEnd }
-        }
-      },
-      {
-        $project: {
-          createdBy: '$comments.createdBy',
-          section: '$comments.section',
-          text: '$comments.text',
-          createdAt: '$comments.createdAt'
-        }
-      }
-    ]);
-  } catch (err) {}
-
   const allTodayComments = [...rawStaffComments, ...rawSrComments];
 
   for (const c of allTodayComments) {
@@ -827,22 +844,13 @@ export const getLogisticsDashboardStats = async ({
     }
   }
 
-  // Also count any NDR actions recorded in shipmaxxndrnotes today
-  try {
-    const ndrNotesCol = mongoose.connection.db.collection('shipmaxxndrnotes');
-    const ndrNotesToday = await ndrNotesCol.find({
-      createdBy: { $in: logisticsUsers.map(u => u._id) },
-      createdAt: { $gte: todayStart, $lte: todayEnd }
-    }).toArray();
-
-    for (const n of ndrNotesToday) {
-      const uid = String(n.createdBy);
-      if (staffStatsMap[uid]) {
-        staffStatsMap[uid].rtoComments++;
-        staffStatsMap[uid].totalComments++;
-      }
+  for (const n of (ndrNotesToday || [])) {
+    const uid = String(n.createdBy);
+    if (staffStatsMap[uid]) {
+      staffStatsMap[uid].rtoComments++;
+      staffStatsMap[uid].totalComments++;
     }
-  } catch (err) {}
+  }
 
   // Leaderboard ranking
   const leaderboard = Object.values(staffStatsMap).map(s => {
@@ -898,50 +906,14 @@ export const getLogisticsDashboardStats = async ({
   rtoRate = totalShipments > 0 ? Math.min(100, Math.round((rtoDisplayCount / rateDivisor) * 100)) : 0;
   ndrRate = totalShipments > 0 ? Math.min(100, Math.round((ndrDisplayCount / rateDivisor) * 100)) : 0;
 
-  // ── RTO Delivered & In-Transit Breakdown (Current Period) ──────────
-  const rtoDeliveredQuery = isAllTime
-    ? { status: /rto_delivered/i }
-    : { status: /rto_delivered/i, ...(startDate && endDate ? { $or: [{ status_updated_at: { $gte: startDate, $lte: endDate } }, { createdAt: { $gte: startDate, $lte: endDate } }] } : {}) };
-
-  const [rtoDeliveredSM, rtoDeliveredSR] = await Promise.all([
-    ShipmaxxOrder.countDocuments(buildCourierQuery(rtoDeliveredQuery)).catch(() => 0),
-    ShiprocketOrder.countDocuments(buildCourierQuery(rtoDeliveredQuery)).catch(() => 0)
-  ]);
+  // ── RTO Delivered & In-Transit Breakdown (already fetched in parallel) ──
   const rtoDeliveredCount = rtoDeliveredSM + rtoDeliveredSR;
   const rtoInTransitCount = rtoDisplayCount;
   const totalRtoPeriod = rtoInTransitCount + rtoDeliveredCount;
   const rtoInTransitPct = totalRtoPeriod > 0 ? Math.round((rtoInTransitCount / totalRtoPeriod) * 100) : 0;
   const rtoDeliveredPct = totalRtoPeriod > 0 ? Math.round((rtoDeliveredCount / totalRtoPeriod) * 100) : 0;
 
-  // ── 6-Month Historical RTO Trend & Percentages ─────────────────────
-  const sixMonthsAgo = new Date();
-  sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 5);
-  sixMonthsAgo.setDate(1);
-  sixMonthsAgo.setHours(0, 0, 0, 0);
-
-  const getMonthlyBreakdown = async (model) => {
-    return model.aggregate([
-      { $match: buildCourierQuery({ createdAt: { $gte: sixMonthsAgo } }) },
-      {
-        $project: {
-          month: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
-          status: 1
-        }
-      },
-      {
-        $group: {
-          _id: { month: '$month', status: '$status' },
-          count: { $sum: 1 }
-        }
-      }
-    ]);
-  };
-
-  const [smMonthly, srMonthly] = await Promise.all([
-    getMonthlyBreakdown(ShipmaxxOrder).catch(() => []),
-    getMonthlyBreakdown(ShiprocketOrder).catch(() => [])
-  ]);
-
+  // ── 6-Month Historical RTO Trend & Percentages (already fetched in parallel) ──
   const monthMap = {};
   const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -988,13 +960,7 @@ export const getLogisticsDashboardStats = async ({
   processMonthly(smMonthly);
   processMonthly(srMonthly);
 
-  // Sync current month delivered count with actual delivered_at deliveries (e.g. 245 in Oct)
-  const currentMonthKey = `${y}-${String(m + 1).padStart(2, '0')}`;
-  const startCurrentMonth = new Date(Date.UTC(y, m, 1) - IST_OFFSET);
-  const [curMonthDelSM, curMonthDelSR] = await Promise.all([
-    ShipmaxxOrder.countDocuments(buildCourierQuery({ status: /^delivered$/i, delivered_at: { $gte: startCurrentMonth } })).catch(() => 0),
-    ShiprocketOrder.countDocuments(buildCourierQuery({ status: /^delivered$/i, delivered_at: { $gte: startCurrentMonth } })).catch(() => 0),
-  ]);
+  // Sync current month delivered count with actual delivered_at deliveries (already fetched in parallel)
   const curMonthRealDelivered = curMonthDelSM + curMonthDelSR;
 
   const monthlyRtoBreakdown = Object.values(monthMap)

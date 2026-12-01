@@ -1473,15 +1473,36 @@ export async function getInvoiceHistory(params) {
   };
 }
 
+
+export async function getStaffShipmentKPIs(preset, from, to, staffId) {
+  const { start, end } = buildDateRange(preset, from, to);
+  const staffScope = await getStaffScope(staffId);
+  const f = await buildOrderFilter(start, end, { staffId, staffScope });
+  const orders = await fetchOrderStats(f);
+  const { kpis } = calcKPIs(orders, start);
+  return kpis || {};
+}
+
 export async function getStaffBreakdown(params = {}) {
   const { preset, from, to } = params;
   const User = mongoose.model('User');
   const salesStaff = await User.find({ role: 'sales', isDeleted: false }).select('_id name role').sort({ name: 1 }).lean();
   const supportStaff = await User.find({ role: 'support', isDeleted: false }).select('_id name role').sort({ name: 1 }).lean();
+  const allStaff = [...salesStaff, ...supportStaff];
+  const staffIdSet = new Set(allStaff.map(u => String(u._id)));
 
   const { getAllStaffStats } = await import('../dashboard/dashboard.service.js');
   const targetDate = (from && from !== 'undefined') ? from : new Date().toISOString().split('T')[0];
-  const crmRes = await getAllStaffStats(targetDate, from, to, preset || 'today');
+
+  const { start, end } = buildDateRange(preset || 'month', from, to);
+  const globalFilter = { createdAt: { $gte: start, $lte: end }, is_manual_bill: { $ne: true } };
+
+  // Run CRM stats and Shipment orders concurrently in parallel
+  const [crmRes, allOrders] = await Promise.all([
+    getAllStaffStats(targetDate, from, to, preset || 'today'),
+    fetchOrderStats(globalFilter)
+  ]);
+
   const crmStatsList = crmRes?.staffStats || [];
   const crmMap = {};
   crmStatsList.forEach(item => {
@@ -1490,38 +1511,56 @@ export async function getStaffBreakdown(params = {}) {
     }
   });
 
-  const allStaff = [...salesStaff, ...supportStaff];
-  const staffResults = await Promise.all(
-    allStaff.map(async (u) => {
-      const uId = String(u._id);
-      const res = await getKPIs({ preset: preset || 'month', from, to, staffId: uId });
-      const k = res.kpis || {};
-      const rtoNdr = (k.undelivered?.value || 0) + (k.rto?.value || 0) + (k.rtoIntersite?.value || 0);
+  // Group orders by staff member
+  const staffOrdersMap = new Map();
+  allStaff.forEach(u => staffOrdersMap.set(String(u._id), []));
 
-      const crmItem = crmMap[uId] || {};
-      return {
-        id: uId,
-        name: u.name,
-        role: u.role,
-        // CRM breakdown fields
-        leads: crmItem.leadsAdded || 0,
-        tasks: crmItem.tasksAssigned || 0,
-        pendingTasks: crmItem.pendingTasks || 0,
-        afterCheckoutLeads: crmItem.afterCheckoutLeads || 0,
-        afterCheckoutTasks: crmItem.afterCheckoutTasks || 0,
-        cnp: crmItem.todayCnp || 0,
-        callAgain: crmItem.todayCallAgain || 0,
-        notInterested: crmItem.todayNotInterested || 0,
-        verified: Math.max(crmItem.todayVerifications || 0, crmItem.verifiedCount || 0, k.verified?.value || 0),
-        // Shipment breakdown fields
-        totalShipments: k.totalShipments?.value || 0,
-        delivered: k.delivered?.value || 0,
-        inTransit: k.inTransit?.value || 0,
-        ofd: k.ofd?.value || 0,
-        rtoNdr: rtoNdr
-      };
-    })
-  );
+  for (const o of allOrders) {
+    const matchedUids = new Set();
+    const vUid = String(o.verified_by?._id || o.verified_by || '');
+    const cUid = String(o.created_by?._id || o.created_by || '');
+    const tUid = String(o.task_created_by?._id || o.task_created_by || '');
+    const lUid = String(o.lead_id?.assignedTo?._id || o.lead_id?.assignedTo || '');
+    const verUid = String(o.verification_id?.assignedTo?._id || o.verification_id?.assignedTo || '');
+
+    [vUid, cUid, tUid, lUid, verUid].forEach(id => {
+      if (id && staffIdSet.has(id)) matchedUids.add(id);
+    });
+
+    matchedUids.forEach(uid => {
+      staffOrdersMap.get(uid)?.push(o);
+    });
+  }
+
+  const staffResults = allStaff.map(u => {
+    const uId = String(u._id);
+    const uOrders = staffOrdersMap.get(uId) || [];
+    const k = calcKPIs(uOrders, start);
+    const rtoNdr = (k.undelivered || 0) + (k.rto || 0) + (k.rtoIntersite || 0);
+
+    const crmItem = crmMap[uId] || {};
+    return {
+      id: uId,
+      name: u.name,
+      role: u.role,
+      // CRM breakdown fields
+      leads: crmItem.leadsAdded || 0,
+      tasks: crmItem.tasksAssigned || 0,
+      pendingTasks: crmItem.pendingTasks || 0,
+      afterCheckoutLeads: crmItem.afterCheckoutLeads || 0,
+      afterCheckoutTasks: crmItem.afterCheckoutTasks || 0,
+      cnp: crmItem.todayCnp || 0,
+      callAgain: crmItem.todayCallAgain || 0,
+      notInterested: crmItem.todayNotInterested || 0,
+      verified: Math.max(crmItem.todayVerifications || 0, crmItem.verifiedCount || 0),
+      // Shipment breakdown fields
+      totalShipments: k.total || 0,
+      delivered: k.delivered || 0,
+      inTransit: k.inTransit || 0,
+      ofd: k.ofd || 0,
+      rtoNdr: rtoNdr
+    };
+  });
 
   return {
     sales: staffResults.filter(s => s.role === 'sales'),

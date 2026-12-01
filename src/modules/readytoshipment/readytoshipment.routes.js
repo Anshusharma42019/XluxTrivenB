@@ -1,6 +1,7 @@
 import express from 'express';
 import auth from '../../middleware/auth.js';
 import departmentFilter from '../../middleware/departmentFilter.js';
+import { cacheMiddleware } from '../../middleware/cache.js';
 import ReadyToShipment from './readytoshipment.model.js';
 import Task from '../task/task.model.js';
 
@@ -8,7 +9,7 @@ const router = express.Router();
 
 // Stats — pincode & state wise aggregation of ready-to-ship orders
 // Supports drill-down via ?filterState=<state> or ?filterPincode=<pincode>
-router.get('/stats', auth('admin', 'manager', 'sales', 'logistics'), departmentFilter, async (req, res) => {
+router.get('/stats', auth('admin', 'manager', 'sales', 'logistics'), departmentFilter, cacheMiddleware(30), async (req, res) => {
   try {
     const taskQuery = { status: { $in: ['ready_to_shipment', 'dispatch', 'dispatched'] }, isDeleted: false };
     
@@ -210,7 +211,7 @@ router.get('/stats', auth('admin', 'manager', 'sales', 'logistics'), departmentF
 });
 
 // Fast fetch — filter at DB level, no JS filtering
-router.get('/', auth('admin', 'manager', 'sales', 'logistics'), departmentFilter, async (req, res) => {
+router.get('/', auth('admin', 'manager', 'sales', 'logistics'), departmentFilter, cacheMiddleware(30), async (req, res) => {
   try {
     const { dayFilter, customDate, typeFilter, search } = req.query;
 

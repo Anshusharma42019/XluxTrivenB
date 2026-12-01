@@ -2,13 +2,14 @@ import express from 'express';
 import auth from '../../middleware/auth.js';
 import requireCheckedIn from '../../middleware/requireCheckedIn.js';
 import departmentFilter from '../../middleware/departmentFilter.js';
+import { cacheMiddleware } from '../../middleware/cache.js';
 import CallAgain from './callagain.model.js';
 import { Lead } from '../lead/lead.model.js';
 
 const router = express.Router();
 
 // GET all call-again records
-router.get('/', auth('admin', 'manager', 'sales', 'support'), departmentFilter, async (req, res) => {
+router.get('/', auth('admin', 'manager', 'sales', 'support'), departmentFilter, cacheMiddleware(30), async (req, res) => {
   try {
     const query = { status: { $nin: ['done', 'completed', 'archived'] }, isDeleted: { $ne: true }, isArchived: { $ne: true } };
     const { filter, department } = req.query;

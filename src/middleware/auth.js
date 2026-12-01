@@ -2,6 +2,7 @@ import jwt from 'jsonwebtoken';
 import { config } from '../config/config.js';
 import ApiError from '../utils/ApiError.js';
 import catchAsync from '../utils/catchAsync.js';
+import { cache } from '../utils/cache.js';
 
 /**
  * Middleware to protect routes and check roles.
@@ -29,14 +30,22 @@ const auth = (...requiredRoles) => catchAsync(async (req, res, next) => {
 
   let liveDepts = decoded.departments || [];
   let userRole = decoded.role;
-  try {
-    const { User } = await import('../modules/user/user.model.js');
-    const dbUser = await User.findById(decoded.sub).select('role departments').lean();
-    if (dbUser) {
-      liveDepts = dbUser.departments || [];
-      userRole = dbUser.role || userRole;
-    }
-  } catch (e) {}
+  const authCacheKey = `auth_user_${decoded.sub}`;
+  const cachedUser = cache.get(authCacheKey);
+  if (cachedUser && !cachedUser.isStale && cachedUser.value) {
+    liveDepts = cachedUser.value.departments;
+    userRole = cachedUser.value.role;
+  } else {
+    try {
+      const { User } = await import('../modules/user/user.model.js');
+      const dbUser = await User.findById(decoded.sub).select('role departments').lean();
+      if (dbUser) {
+        liveDepts = dbUser.departments || [];
+        userRole = dbUser.role || userRole;
+        cache.set(authCacheKey, { role: userRole, departments: liveDepts }, 60, 120);
+      }
+    } catch (e) {}
+  }
 
   req.user = { _id: decoded.sub, id: decoded.sub, role: userRole, departments: liveDepts };
   next();

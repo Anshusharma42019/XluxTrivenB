@@ -3,13 +3,14 @@ import auth from '../../middleware/auth.js';
 import requireCheckedIn from '../../middleware/requireCheckedIn.js';
 import validate from '../../middleware/validate.js';
 import departmentFilter from '../../middleware/departmentFilter.js';
+import { cacheMiddleware } from '../../middleware/cache.js';
 import * as taskValidation from './task.validation.js';
 import taskController from './task.controller.js';
 import Task from './task.model.js';
 
 const router = express.Router();
 
-router.get('/daily', auth('admin', 'manager', 'sales', 'support'), departmentFilter, taskController.getDailyTasks);
+router.get('/daily', auth('admin', 'manager', 'sales', 'support'), departmentFilter, cacheMiddleware(30), taskController.getDailyTasks);
 router.get('/by-lead/:leadId', auth('admin', 'manager', 'sales', 'support'), departmentFilter, taskController.getTaskByLead);
 router.post('/check-tasks', taskController.checkTasks);
 
@@ -41,7 +42,7 @@ router.post('/cleanup-duplicates', auth('admin', 'manager'), async (req, res) =>
 router
   .route('/')
   .post(auth('admin', 'manager', 'sales', 'support'), departmentFilter, requireCheckedIn, validate(taskValidation.createTask), taskController.createTask)
-  .get(auth('admin', 'manager', 'sales', 'support'), departmentFilter, validate(taskValidation.getTasks), taskController.getTasks);
+  .get(auth('admin', 'manager', 'sales', 'support'), departmentFilter, cacheMiddleware(30), validate(taskValidation.getTasks), taskController.getTasks);
 
 router
   .route('/:taskId')

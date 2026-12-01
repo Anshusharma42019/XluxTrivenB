@@ -1,12 +1,11 @@
 class MemoryCache {
-  constructor(maxSize = 1000, pruneIntervalMs = 60000) {
+  constructor(maxSize = 2000, pruneIntervalMs = 60000) {
     this.cache = new Map();
     this.maxSize = maxSize;
 
-    // Periodically prune expired items to prevent memory leaks
+    // Periodically prune fully expired items beyond stale grace window
     if (pruneIntervalMs > 0) {
       this.pruneInterval = setInterval(() => this.prune(), pruneIntervalMs);
-      // unref the timer so it doesn't block the Node process from exiting
       if (this.pruneInterval && typeof this.pruneInterval.unref === 'function') {
         this.pruneInterval.unref();
       }
@@ -14,17 +13,16 @@ class MemoryCache {
   }
 
   /**
-   * Store a value in the cache with a specified TTL.
-   * Evicts the oldest item if the maximum cache size is reached.
+   * Store a value in the cache with a specified TTL and Stale-While-Revalidate grace period.
    * @param {string} key 
    * @param {any} value 
-   * @param {number} ttlSeconds 
+   * @param {number} ttlSeconds - Time until fresh expires (default 60s)
+   * @param {number} staleGraceSeconds - Additional time stale data is served instantly (default 3600s)
    */
-  set(key, value, ttlSeconds) {
-    // If the key exists, delete it first to renew its order position
+  set(key, value, ttlSeconds = 60, staleGraceSeconds = 3600) {
     this.cache.delete(key);
 
-    // Evict oldest (least recently used) if cache is full
+    // Evict oldest if full
     if (this.cache.size >= this.maxSize) {
       const oldestKey = this.cache.keys().next().value;
       if (oldestKey) {
@@ -32,30 +30,35 @@ class MemoryCache {
       }
     }
 
-    const expiresAt = Date.now() + (ttlSeconds * 1000);
-    this.cache.set(key, { value, expiresAt });
+    const now = Date.now();
+    const expiresAt = now + (ttlSeconds * 1000);
+    const staleUntil = expiresAt + (staleGraceSeconds * 1000);
+    this.cache.set(key, { value, expiresAt, staleUntil });
   }
 
   /**
-   * Retrieve a value from the cache. Returns null if expired or not found.
-   * Moves accessed keys to the end of the Map (LRU order logic).
+   * Retrieve a value from the cache.
+   * Returns { value, isStale } if found within valid or stale grace window, or null if expired/missing.
+   * Moves accessed keys to end of Map (LRU).
    * @param {string} key 
-   * @returns {any|null}
+   * @returns {{ value: any, isStale: boolean } | null}
    */
   get(key) {
     const cached = this.cache.get(key);
     if (!cached) return null;
     
-    if (Date.now() > cached.expiresAt) {
+    const now = Date.now();
+    if (now > cached.staleUntil) {
       this.cache.delete(key);
       return null;
     }
 
-    // Refresh insertion order (re-insert key to mark it as recently used)
+    // Refresh insertion order (LRU)
     this.cache.delete(key);
     this.cache.set(key, cached);
 
-    return cached.value;
+    const isStale = now > cached.expiresAt;
+    return { value: cached.value, isStale };
   }
 
   /**
@@ -74,8 +77,21 @@ class MemoryCache {
   }
 
   /**
+   * Mark all keys matching a specific substring/pattern as stale.
+   * Unlike delPattern, this keeps the existing data in memory so the next GET
+   * request returns instantly in < 1ms as STALE instead of waiting for a slow cold query.
+   * @param {string} pattern 
+   */
+  markStalePattern(pattern) {
+    for (const [key, cached] of this.cache.entries()) {
+      if (key.includes(pattern)) {
+        cached.expiresAt = 0; // Mark stale, keep in memory until staleUntil
+      }
+    }
+  }
+
+  /**
    * Delete all keys matching a specific substring/pattern.
-   * Useful for pattern-based cache invalidation.
    * @param {string} pattern 
    */
   delPattern(pattern) {
@@ -87,12 +103,12 @@ class MemoryCache {
   }
 
   /**
-   * Remove all expired entries from memory.
+   * Remove all entries past their stale grace period from memory.
    */
   prune() {
     const now = Date.now();
     for (const [key, cached] of this.cache.entries()) {
-      if (now > cached.expiresAt) {
+      if (now > cached.staleUntil) {
         this.cache.delete(key);
       }
     }

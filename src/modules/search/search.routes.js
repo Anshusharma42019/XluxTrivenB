@@ -65,17 +65,23 @@ router.get('/', auth('admin', 'manager', 'sales', 'support', 'logistics'), catch
   }
 
   if (isPhoneQuery && cleanPhone) {
-    // STRICT PHONE SEARCH: Search ONLY phone fields (or order_id/awb if digits match an order ID/AWB)
+    // STRICT PHONE SEARCH: Prioritize exact 10-digit equality for B-Tree index hit (<1ms)
+    const phoneOptions = [
+      { phone: cleanPhone },
+      { phone: '+91' + cleanPhone },
+      { phone: '91' + cleanPhone },
+      { phone: phoneReg },
+      ...(isValidObjectId ? [{ _id: queryStr }] : [])
+    ];
     leadMatch = { 
       isDeleted: false, 
-      $or: [
-        { phone: phoneReg },
-        ...(isValidObjectId ? [{ _id: queryStr }] : [])
-      ]
+      $or: phoneOptions
     };
 
     orderMatch = {
       $or: [
+        { billing_phone: cleanPhone },
+        { billing_phone: '+91' + cleanPhone },
         { billing_phone: phoneReg },
         { order_id: safeRegex },
         { awb_code: safeRegex }

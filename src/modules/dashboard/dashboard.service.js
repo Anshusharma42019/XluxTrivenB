@@ -70,10 +70,22 @@ export const getStaffStats = async (userId, targetDate, from, to, userDepartment
   const userLeads = await Lead.find({ assignedTo: uid }).select('_id').lean();
   const leadIds = userLeads.map(l => l._id);
 
+  const userOrderFilter = [
+    { task_created_by: uid },
+    { verified_by: uid },
+    { created_by: uid }
+  ];
+  if (leadIds.length > 0) {
+    userOrderFilter.push({ lead_id: { $in: leadIds } });
+  }
+
   const deliveredQuery = {
     status: { $regex: /^delivered$/i },
     is_manual_bill: { $ne: true },
-    ...(isAllTime ? {} : { $or: [{ delivered_at: { $gte: start, $lte: end } }, { updatedAt: { $gte: start, $lte: end } }] })
+    $and: [
+      { $or: userOrderFilter },
+      ...(isAllTime ? [] : [{ $or: [{ delivered_at: { $gte: start, $lte: end } }, { updatedAt: { $gte: start, $lte: end } }] }])
+    ]
   };
 
   const [ordersSR, ordersSM] = await Promise.all([
@@ -569,64 +581,30 @@ export const getAllStaffStats = async (targetDate, fromDate, toDate, preset, req
   const queryMaxEnd = isAllTime ? null : (endOfDay > monthEnd ? endOfDay : monthEnd);
 
   const yestStart = new Date(startOfDay.getTime() - 24 * 60 * 60 * 1000);
+  const isPeriodPreset = Boolean(preset && preset !== 'today');
 
-  // 2. Fetch Bulk Data in parallel
-  const [
-    allAttendances, allAppointments, allTargets, allVerifications, allTasks, 
-    allCnps, allCallAgains, allLeadsData, allOrdersSR, allOrdersSM, allCommissions,
-    allOnHoldOrders
-  ] = await Promise.all([
+  // 2. Fetch Bulk Data in parallel (Optimized: use fast aggregations for period presets like month/weekly/custom)
+  const parallelQueries = [
     Attendance.find({ date: { $gte: yestStart, $lte: endOfDay }, isDeleted: false }).select('user date checkIn checkOut workingHours').lean(),
     Appointment.find({ appointmentDate: { $gte: startOfDay, $lte: endOfDay }, isDeleted: false }).select('doctorName status').lean(),
     StaffTarget.find({ date: { $gte: fromDate || dateStr, $lte: toDate || dateStr } }).lean(),
     Verification.find({ isDeleted: { $ne: true }, ...(isAllTime ? {} : { createdAt: { $gte: queryMinStart, $lte: queryMaxEnd } }) }).select('assignedTo verifiedBy status createdAt updatedAt').lean(),
-    Task.find({ 
-      ...(isAllTime ? {} : {
-        $or: [
-          { status: 'pending' }, 
-          { createdAt: { $gte: yestStart, $lte: endOfDay } },
-          { updatedAt: { $gte: yestStart, $lte: endOfDay } }
-        ]
-      })
-    }).select('lead assignedTo status notes updatedAt createdAt').lean(),
-    Cnp.find({ 
-      ...(isAllTime ? {} : { 
-        $or: [
-          { createdAt: { $gte: yestStart, $lte: endOfDay } },
-          { updatedAt: { $gte: yestStart, $lte: endOfDay } }
-        ]
-      }) 
-    }).select('assignedTo notes createdAt updatedAt').lean(),
-    CallAgain.find({ 
-      ...(isAllTime ? {} : { 
-        $or: [
-          { createdAt: { $gte: yestStart, $lte: endOfDay } },
-          { updatedAt: { $gte: yestStart, $lte: endOfDay } }
-        ]
-      }) 
-    }).select('lead assignedTo status notes createdAt updatedAt').lean(),
-    Lead.find({ 
-      ...(isAllTime ? {} : {
-        $or: [
-          { createdAt: { $gte: yestStart, $lte: endOfDay } },
-          { updatedAt: { $gte: yestStart, $lte: endOfDay } }
-        ]
-      }) 
-    }).select('assignedTo status cnp notes follow_ups createdAt updatedAt').lean(),
-    Order.find({ 
-      status: { $nin: ['cancelled', 'CANCELLED', 'Cancelled'] },
-      is_manual_bill: { $ne: true },
-      ...(isAllTime ? {} : { createdAt: { $gte: queryMinStart, $lte: queryMaxEnd } })
-    }).select('comments billing_phone shipping_phone lead_id task_created_by created_by verified_by source_order_id status createdAt updatedAt')
-      .populate('lead_id', 'assignedTo')
-      .lean(),
-    ShipmaxxOrder.find({ 
-      status: { $nin: ['cancelled', 'CANCELLED', 'Cancelled'] },
-      is_manual_bill: { $ne: true },
-      ...(isAllTime ? {} : { createdAt: { $gte: queryMinStart, $lte: queryMaxEnd } })
-    }).select('comments billing_phone shipping_phone lead_id task_created_by created_by verified_by source_order_id status createdAt updatedAt')
-      .populate('lead_id', 'assignedTo')
-      .lean(),
+    Order.find(
+      { 
+        status: { $nin: ['cancelled', 'CANCELLED', 'Cancelled'] },
+        is_manual_bill: { $ne: true },
+        ...(isAllTime ? {} : { createdAt: { $gte: queryMinStart, $lte: queryMaxEnd } })
+      },
+      'billing_phone shipping_phone lead_id task_created_by created_by verified_by source_order_id status createdAt updatedAt'
+    ).lean(),
+    ShipmaxxOrder.find(
+      { 
+        status: { $nin: ['cancelled', 'CANCELLED', 'Cancelled'] },
+        is_manual_bill: { $ne: true },
+        ...(isAllTime ? {} : { createdAt: { $gte: queryMinStart, $lte: queryMaxEnd } })
+      },
+      'billing_phone shipping_phone lead_id task_created_by created_by verified_by source_order_id status createdAt updatedAt'
+    ).lean(),
     ReorderCommission.aggregate([
       { $match: { 
           status: { $in: ['pending', 'paid'] },
@@ -637,8 +615,113 @@ export const getAllStaffStats = async (targetDate, fromDate, toDate, preset, req
     OnHoldOrder ? OnHoldOrder.find({
       isDeleted: { $ne: true },
       ...(isAllTime ? {} : { updatedAt: { $gte: yestStart, $lte: queryMaxEnd } })
-    }).select('assignedTo created_by task_created_by updatedAt createdAt').lean() : Promise.resolve([])
-  ]);
+    }).select('assignedTo created_by task_created_by updatedAt createdAt').lean() : Promise.resolve([]),
+    Task.aggregate([
+      { $match: { $or: [{ status: 'pending' }, { status: null }, { status: { $exists: false } }] } },
+      { $group: { _id: '$assignedTo', count: { $sum: 1 } } }
+    ])
+  ];
+
+  if (isPeriodPreset) {
+    parallelQueries.push(
+      Task.aggregate([
+        { $match: { createdAt: { $gte: startOfDay, $lte: endOfDay } } },
+        { $group: { _id: { assignedTo: '$assignedTo', status: '$status' }, count: { $sum: 1 } } }
+      ]),
+      Lead.aggregate([
+        { $match: { createdAt: { $gte: startOfDay, $lte: endOfDay }, isDeleted: false } },
+        { $group: { _id: '$assignedTo', count: { $sum: 1 } } }
+      ]),
+      Cnp.aggregate([
+        { $match: { createdAt: { $gte: startOfDay, $lte: endOfDay } } },
+        { $group: { _id: '$assignedTo', count: { $sum: 1 } } }
+      ]),
+      CallAgain.aggregate([
+        { $match: { createdAt: { $gte: startOfDay, $lte: endOfDay } } },
+        { $group: { _id: { assignedTo: '$assignedTo', status: '$status' }, count: { $sum: 1 } } }
+      ])
+    );
+  } else {
+    parallelQueries.push(
+      Task.find({ 
+        $or: [
+          { createdAt: { $gte: yestStart, $lte: endOfDay } },
+          { updatedAt: { $gte: yestStart, $lte: endOfDay } }
+        ]
+      }).select('lead assignedTo status notes updatedAt createdAt').lean(),
+      Cnp.find({ 
+        $or: [
+          { createdAt: { $gte: yestStart, $lte: endOfDay } },
+          { updatedAt: { $gte: yestStart, $lte: endOfDay } }
+        ]
+      }).select('assignedTo notes createdAt updatedAt').lean(),
+      CallAgain.find({ 
+        $or: [
+          { createdAt: { $gte: yestStart, $lte: endOfDay } },
+          { updatedAt: { $gte: yestStart, $lte: endOfDay } }
+        ]
+      }).select('lead assignedTo status notes createdAt updatedAt').lean(),
+      Lead.find(
+        {
+          $or: [
+            { createdAt: { $gte: yestStart, $lte: endOfDay } },
+            { updatedAt: { $gte: yestStart, $lte: endOfDay } }
+          ]
+        },
+        {
+          assignedTo: 1, status: 1, cnp: 1, createdAt: 1, updatedAt: 1, follow_ups: 1,
+          notes: {
+            $filter: {
+              input: { $ifNull: ['$notes', []] },
+              as: 'n',
+              cond: { $gte: ['$n.createdAt', yestStart] }
+            }
+          }
+        }
+      ).lean()
+    );
+  }
+
+  const queryResults = await Promise.all(parallelQueries);
+  const allAttendances = queryResults[0];
+  const allAppointments = queryResults[1];
+  const allTargets = queryResults[2];
+  const allVerifications = queryResults[3];
+  const allOrdersSR = queryResults[4];
+  const allOrdersSM = queryResults[5];
+  const allCommissions = queryResults[6];
+  const allOnHoldOrders = queryResults[7];
+  const pendingTaskCounts = queryResults[8];
+
+  let allTasks = [];
+  let allCnps = [];
+  let allCallAgains = [];
+  let allLeadsData = [];
+  let taskAggResults = null;
+  let leadAggResults = null;
+  let cnpAggResults = null;
+  let callAgainAggResults = null;
+
+  if (isPeriodPreset) {
+    taskAggResults = queryResults[9];
+    leadAggResults = queryResults[10];
+    cnpAggResults = queryResults[11];
+    callAgainAggResults = queryResults[12];
+  } else {
+    allTasks = queryResults[9];
+    allCnps = queryResults[10];
+    allCallAgains = queryResults[11];
+    allLeadsData = queryResults[12];
+  }
+
+  if (Array.isArray(pendingTaskCounts)) {
+    for (const p of pendingTaskCounts) {
+      const uid = String(p._id || '');
+      if (statsMap[uid] && statsMap[uid].user.role !== 'doctor') {
+        statsMap[uid].pendingTasks = p.count;
+      }
+    }
+  }
 
   // Build Phone-to-Staff mapping across Lead, Task, and Verification to match unlinked orders by customer phone number
   const phoneToStaffMap = new Map();
@@ -663,11 +746,14 @@ export const getAllStaffStats = async (targetDate, fromDate, toDate, preset, req
   };
 
   const targetPhones = new Set();
+  const isOrderTodayForPhone = (d) => isAllTime || (d && new Date(d) >= startOfDay && new Date(d) <= endOfDay);
   [...allOrdersSR, ...allOrdersSM].forEach(o => {
-    const p1 = String(o.billing_phone || '').replace(/\D/g, '').slice(-10);
-    const p2 = String(o.shipping_phone || '').replace(/\D/g, '').slice(-10);
-    if (p1.length === 10) targetPhones.add(p1);
-    if (p2.length === 10) targetPhones.add(p2);
+    if (isOrderTodayForPhone(o.createdAt)) {
+      const p1 = String(o.billing_phone || '').replace(/\D/g, '').slice(-10);
+      const p2 = String(o.shipping_phone || '').replace(/\D/g, '').slice(-10);
+      if (p1.length === 10) targetPhones.add(p1);
+      if (p2.length === 10) targetPhones.add(p2);
+    }
   });
   const phoneArray = Array.from(targetPhones);
 
@@ -863,6 +949,54 @@ export const getAllStaffStats = async (targetDate, fromDate, toDate, preset, req
     }
   };
 
+  // Fast aggregate results mapping for period presets (month, weekly, custom)
+  if (isPeriodPreset) {
+    if (taskAggResults) {
+      for (const t of taskAggResults) {
+        const uid = String(t._id?.assignedTo || '');
+        if (statsMap[uid] && ['sales', 'support', 'logistics', 'manager'].includes(statsMap[uid].user.role)) {
+          statsMap[uid].tasksAssigned += (t.count || 0);
+          const st = String(t._id?.status || 'pending').toLowerCase();
+          if (st === 'cnp') {
+            statsMap[uid].todayCnp += t.count;
+          } else if (['call_again', 'follow_up', 'overdue'].includes(st)) {
+            statsMap[uid].todayCallAgain += t.count;
+          } else if (['verified', 'completed', 'verification', 'ready_to_shipment', 'dispatch', 'dispatched'].includes(st)) {
+            statsMap[uid].verifiedCount += t.count;
+          } else if (['not_interested', 'cancel_call', 'closed_lost', 'cancelled'].includes(st)) {
+            statsMap[uid].todayNotInterested += t.count;
+          } else if (st === 'interested') {
+            statsMap[uid].todayInterested += t.count;
+          }
+        }
+      }
+    }
+    if (leadAggResults) {
+      for (const l of leadAggResults) {
+        const uid = String(l._id || '');
+        if (statsMap[uid] && statsMap[uid].user.role === 'sales') {
+          statsMap[uid].leadsAdded += (l.count || 0);
+        }
+      }
+    }
+    if (cnpAggResults) {
+      for (const c of cnpAggResults) {
+        const uid = String(c._id || '');
+        if (statsMap[uid] && ['sales', 'support'].includes(statsMap[uid].user.role)) {
+          statsMap[uid].todayCnp = Math.max(statsMap[uid].todayCnp, c.count || 0);
+        }
+      }
+    }
+    if (callAgainAggResults) {
+      for (const ca of callAgainAggResults) {
+        const uid = String(ca._id?.assignedTo || '');
+        if (statsMap[uid] && ['sales', 'support'].includes(statsMap[uid].user.role)) {
+          statsMap[uid].todayCallAgain = Math.max(statsMap[uid].todayCallAgain, ca.count || 0);
+        }
+      }
+    }
+  }
+
   // Process Cnp
   for (const c of allCnps) {
     const uid = String(c.assignedTo || '');
@@ -891,7 +1025,7 @@ export const getAllStaffStats = async (targetDate, fromDate, toDate, preset, req
   for (const t of allTasks) {
     const uid = String(t.assignedTo || '');
     if (statsMap[uid] && statsMap[uid].user.role !== 'doctor') {
-      if (t.status === 'pending' || !t.status) {
+      if (isAllTime && (t.status === 'pending' || !t.status)) {
         statsMap[uid].pendingTasks++;
       }
       const isAssignedInRange = isActionInShiftWindow(t.createdAt, uid);
@@ -1570,6 +1704,60 @@ export const getDashboardStats = async (userRole, userId, targetDate, from, to, 
     return q.lean();
   };
 
+
+  const fetchFastMonthKPIs = async () => {
+    try {
+      const now = new Date();
+      const mStart = new Date(Date.UTC(now.getFullYear(), now.getMonth(), 1) - IST_OFFSET);
+      const mEnd = new Date(Date.UTC(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999) - IST_OFFSET);
+      const match = { createdAt: { $gte: mStart, $lte: mEnd }, is_manual_bill: { $ne: true } };
+      if (userRole === 'sales' && currentUid) {
+        match.$or = [{ task_created_by: currentUid }, { created_by: currentUid }, { verified_by: currentUid }];
+      }
+
+      const [srStats, smStats] = await Promise.all([
+        Order.aggregate([
+          { $match: match },
+          { $group: { _id: '$status', count: { $sum: 1 } } }
+        ]),
+        ShipmaxxOrder.aggregate([
+          { $match: match },
+          { $group: { _id: '$status', count: { $sum: 1 } } }
+        ])
+      ]);
+
+      let totalDispatched = 0;
+      let totalDelivered = 0;
+      let totalRto = 0;
+      let totalOfd = 0;
+
+      [...srStats, ...smStats].forEach(item => {
+        const st = String(item._id || '').toLowerCase();
+        totalDispatched += item.count;
+        if (st.includes('delivered') && !st.includes('rto')) totalDelivered += item.count;
+        if (st.includes('rto') || st.includes('rra')) totalRto += item.count;
+        if (st.includes('ofd') || st.includes('out_for_delivery')) totalOfd += item.count;
+      });
+
+      const deliveredRate = totalDispatched > 0 ? Math.round((totalDelivered / totalDispatched) * 100) : 0;
+      const rtoRate = totalDispatched > 0 ? Math.round((totalRto / totalDispatched) * 100) : 0;
+
+      return {
+        kpis: {
+          totalShipments: { value: totalDispatched },
+          delivered: { value: totalDelivered },
+          deliveredRate: { value: deliveredRate },
+          rto: { value: totalRto },
+          rtoIntersite: { value: 0 },
+          rtoRate: { value: rtoRate },
+          ofd: { value: totalOfd }
+        }
+      };
+    } catch (e) {
+      return { kpis: {} };
+    }
+  };
+
   const [orderBreakdownSR, deliveredBreakdownSR, blSR, orderBreakdownSM, deliveredBreakdownSM, blSM, opsMonthData, smxInTransitCount, smxOfdCount] = await Promise.all([
     Order.aggregate([
       { $match: allOrderFilter },
@@ -1587,7 +1775,7 @@ export const getDashboardStats = async (userRole, userId, targetDate, from, to, 
     ]),
     fetchOrderList(ShipmaxxOrder, deliveredFilterSM),
     fetchOrderList(ShipmaxxOrder, backlogFilter),
-    getOpsMonthKPIs({ preset: 'month', staffId: (userRole === 'sales' && userId) ? String(userId) : undefined }).catch(() => null),
+    fetchFastMonthKPIs(),
     ShipmaxxOrder.countDocuments({ status: { $in: ['IN_TRANSIT', 'IN TRANSIT', 'INT', 'in_transit'] } }),
     ShipmaxxOrder.countDocuments({ status: { $in: ['OUT_FOR_DELIVERY', 'OUT FOR DELIVERY', 'OFD', 'out_for_delivery'] } })
   ]);

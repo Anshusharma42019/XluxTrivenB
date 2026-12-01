@@ -1,5 +1,6 @@
 import express from 'express';
 import auth from '../../middleware/auth.js';
+import { cacheMiddleware } from '../../middleware/cache.js';
 import * as callLogController from './callLog.controller.js';
 
 const router = express.Router();
@@ -15,6 +16,7 @@ router.post(
 router.get(
   '/stats',
   auth('admin', 'manager', 'sales', 'support', 'doctor', 'staff', 'logistics'),
+  cacheMiddleware(20),
   callLogController.getStats
 );
 
@@ -22,6 +24,7 @@ router.get(
 router.get(
   '/',
   auth('admin', 'manager', 'sales', 'support', 'doctor', 'staff', 'logistics'),
+  cacheMiddleware(20),
   callLogController.getLogs
 );
 
@@ -29,6 +32,7 @@ router.get(
 router.get(
   '/missed',
   auth('admin', 'manager', 'sales', 'support', 'doctor', 'staff', 'logistics'),
+  cacheMiddleware(20),
   callLogController.getMissedCalls
 );
 

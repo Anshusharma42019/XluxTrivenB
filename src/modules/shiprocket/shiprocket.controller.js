@@ -972,17 +972,46 @@ export const getDeliveredOrders = catchAsync(async (req, res) => {
     Order.countDocuments(match),
   ]);
 
-  const allLeads = await Lead.find({ isDeleted: { $ne: true } }).select('name phone email address').lean();
+  const ordersNeedingPhone = orders.filter(o =>
+    !o.lead_id?.phone && (!o.billing_phone || /^x+$/i.test(o.billing_phone) || o.billing_phone.length < 10)
+  );
+
   const byName = {}, byFirst = {}, byPincode = {}, pinCount = {};
-  for (const l of allLeads) {
-    if (!l.phone) continue;
-    const full = (l.name || '').toLowerCase().trim();
-    byName[full] = l;
-    byFirst[full.split(/\s+/)[0]] = l;
-    const pm = (l.address || '').match(/\b(\d{6})\b/);
-    if (pm) { pinCount[pm[1]] = (pinCount[pm[1]] || 0) + 1; byPincode[pm[1]] = l; }
+  if (ordersNeedingPhone.length > 0) {
+    const firstNames = [...new Set(
+      ordersNeedingPhone
+        .map(o => (o.billing_customer_name || '').trim().split(/\s+/)[0])
+        .filter(n => n.length >= 2)
+    )].slice(0, 150);
+    const pins = [...new Set(
+      ordersNeedingPhone
+        .map(o => String(o.billing_pincode || '').trim())
+        .filter(p => /^\d{6}$/.test(p))
+    )].slice(0, 150);
+
+    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const leadOr = [];
+    if (firstNames.length > 0) {
+      leadOr.push({ name: new RegExp(`^(${firstNames.map(esc).join('|')})`, 'i') });
+    }
+    if (pins.length > 0) {
+      leadOr.push({ address: new RegExp(`\\b(${pins.join('|')})\\b`) });
+    }
+
+    const matchedLeads = leadOr.length > 0
+      ? await Lead.find({ isDeleted: { $ne: true }, $or: leadOr }).select('name phone address').lean()
+      : [];
+
+    for (const l of matchedLeads) {
+      if (!l.phone) continue;
+      const full = (l.name || '').toLowerCase().trim();
+      byName[full] = l;
+      byFirst[full.split(/\s+/)[0]] = l;
+      const pm = (l.address || '').match(/\b(\d{6})\b/);
+      if (pm) { pinCount[pm[1]] = (pinCount[pm[1]] || 0) + 1; byPincode[pm[1]] = l; }
+    }
+    for (const p of Object.keys(pinCount)) { if (pinCount[p] > 1) delete byPincode[p]; }
   }
-  for (const p of Object.keys(pinCount)) { if (pinCount[p] > 1) delete byPincode[p]; }
 
   const getPhone = (name, pincode, masked) => {
     if (masked && !/^x+$/i.test(masked) && masked.length >= 10) return masked;

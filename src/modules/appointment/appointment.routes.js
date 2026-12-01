@@ -1,6 +1,7 @@
 import express from 'express';
 import auth from '../../middleware/auth.js';
 import departmentFilter from '../../middleware/departmentFilter.js';
+import { cacheMiddleware } from '../../middleware/cache.js';
 import appointmentController from './appointment.controller.js';
 
 const router = express.Router();
@@ -8,7 +9,7 @@ const router = express.Router();
 router
   .route('/')
   .post(auth('admin', 'manager', 'sales', 'doctor', 'staff', 'support'), departmentFilter, appointmentController.createAppointment)
-  .get(auth('admin', 'manager', 'sales', 'doctor', 'staff', 'support'), departmentFilter, appointmentController.getAppointments);
+  .get(auth('admin', 'manager', 'sales', 'doctor', 'staff', 'support'), departmentFilter, cacheMiddleware(30), appointmentController.getAppointments);
 
 router.get('/availability', auth('admin', 'manager', 'sales', 'doctor', 'staff', 'support'), departmentFilter, appointmentController.getAvailability);
 router.get('/booked-slots', auth('admin', 'manager', 'sales', 'doctor', 'staff', 'support'), departmentFilter, appointmentController.getBookedSlots);

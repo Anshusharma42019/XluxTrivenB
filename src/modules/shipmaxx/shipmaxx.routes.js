@@ -388,10 +388,10 @@ router.post('/auth/login', auth(), c.login);
 router.post('/auth/set-password', auth(), c.setPassword);
 
 // ── Orders (specific routes BEFORE parameterized) ─────────────────────────────
-router.get('/orders', auth(), c.getOrders);
-router.get('/orders/stats', c.getDeliveredStats);
-router.get('/orders/status', auth(), c.getStatusOrders);
-router.get('/orders/delivered', c.getDeliveredOrders);
+router.get('/orders', auth(), cacheMiddleware(30), c.getOrders);
+router.get('/orders/stats', cacheMiddleware(30), c.getDeliveredStats);
+router.get('/orders/status', auth(), cacheMiddleware(30), c.getStatusOrders);
+router.get('/orders/delivered', cacheMiddleware(30), c.getDeliveredOrders);
 router.get('/orders/delivered-schema', auth(), c.getDeliveredOrdersFromSchema);
 router.get('/orders/in-transit-schema', auth(), c.getInTransitOrdersFromSchema);
 router.get('/orders/with-followups', auth(), cacheMiddleware(30), c.getOrdersWithFollowUps);
@@ -454,8 +454,8 @@ router.post('/warehouses/create', auth(), c.createWarehouse);
 router.get('/invoice/:order_id', auth(), c.getInvoice);
 
 // ── NDR & NDR Notes ───────────────────────────────────────────────────────────
-router.get('/ndr/stats', auth(), c.getNdrStats);
-router.get('/ndr', auth(), c.getNdrList);
+router.get('/ndr/stats', auth(), cacheMiddleware(30), c.getNdrStats);
+router.get('/ndr', auth(), cacheMiddleware(30), c.getNdrList);
 router.post('/ndr/action', auth(), c.ndrAction);
 router.post('/ndr/:ndr_id/action', auth(), c.ndrAction);
 router.post('/ndr/bulk-action', auth(), c.ndrBulkAction);

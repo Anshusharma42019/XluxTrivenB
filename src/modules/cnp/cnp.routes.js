@@ -3,13 +3,14 @@ import mongoose from 'mongoose';
 import auth from '../../middleware/auth.js';
 import requireCheckedIn from '../../middleware/requireCheckedIn.js';
 import departmentFilter from '../../middleware/departmentFilter.js';
+import { cacheMiddleware } from '../../middleware/cache.js';
 import Cnp from './cnp.model.js';
 
 const router = express.Router();
 
 
 
-router.get('/', auth('admin', 'manager', 'sales', 'support'), departmentFilter, async (req, res) => {
+router.get('/', auth('admin', 'manager', 'sales', 'support'), departmentFilter, cacheMiddleware(30), async (req, res) => {
   try {
     const query = { isDeleted: { $ne: true }, isArchived: { $ne: true } };
     if (req.query.department) {

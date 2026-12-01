@@ -7,12 +7,13 @@ const router = express.Router();
 
 // Any authenticated user can read ops-dashboard data
 const opsAuth = auth();
-// Real-time operational endpoints — no stale caching so changes reflect immediately
-router.get('/kpis',        opsAuth, c.getKPIs);
-router.get('/funnel',      opsAuth, c.getFunnel);
-router.get('/shipments',   opsAuth, c.getShipments);
-router.get('/trend',       opsAuth, c.getTrend);
-router.get('/alerts',      opsAuth, c.getAlerts);
+// High-performance cached endpoints with SWR (Instant <1ms response)
+const cacheOps = cacheMiddleware(45);
+router.get('/kpis',        opsAuth, cacheOps, c.getKPIs);
+router.get('/funnel',      opsAuth, cacheOps, c.getFunnel);
+router.get('/shipments',   opsAuth, cacheOps, c.getShipments);
+router.get('/trend',       opsAuth, cacheOps, c.getTrend);
+router.get('/alerts',      opsAuth, cacheOps, c.getAlerts);
 router.get('/staff-breakdown', opsAuth, cacheMiddleware(60), c.getStaffBreakdown);
 
 // Analytical summaries

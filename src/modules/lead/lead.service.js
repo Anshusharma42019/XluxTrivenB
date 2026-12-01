@@ -601,8 +601,14 @@ export const getLeads = async (filter, options, userRole, userId, userDepartment
            { _id: { $in: toObjectIds(activeVerLeads) }, cnp: { $ne: true } }
          ]
        });
-    } else {
+    } else if (excludeLeadIds.length <= 1000) {
        query._id = { $nin: excludeLeadIds };
+    } else {
+       // Protection against giant arrays (e.g. 23,000 IDs) which freeze MongoDB B-Tree index scans
+       const criticalExcludes = toObjectIds(activeTaskLeads).slice(0, 500);
+       if (criticalExcludes.length > 0) {
+         query._id = { $nin: criticalExcludes };
+       }
     }
     
     pipeline[0].$match = query;

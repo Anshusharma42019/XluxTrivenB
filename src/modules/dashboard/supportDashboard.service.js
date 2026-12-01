@@ -11,8 +11,62 @@ import CommissionRecord from '../commission/commissionRecord.model.js';
 import OrderChain from '../commission/orderChain.model.js';
 import StaffTarget from './staffTarget.model.js';
 import Task from '../task/task.model.js';
+import { cache } from '../../utils/cache.js';
 
 const IST_OFFSET = 5.5 * 60 * 60 * 1000;
+let reliefRepliesRefreshPromise = null;
+
+const fetchReliefAndRepliesBundle = async () => {
+  const [srReliefFollowups, smxReliefFollowups, verReliefRecords, replyOrders] = await Promise.all([
+    ShiprocketFollowup.find({ relief_percentage: { $ne: null, $gte: 0 } }).lean(),
+    ShipmaxxFollowup.find({
+      $or: [
+        { relief_percentage: { $ne: null, $gte: 0 } },
+        { notes: { $regex: /(aram|fayda|relief)/i } }
+      ]
+    }).lean(),
+    Verification.find({ relief_percentage: { $ne: null, $gte: 0 } }).populate('lead', 'name phone department').lean(),
+    ShipmaxxOrder.find({
+      interakt_reply_text: { $exists: true, $ne: null }
+    })
+      .select('order_id billing_customer_name billing_phone interakt_reply_text interakt_reply_at delivered_at createdAt lead_id')
+      .populate('lead_id', 'department name phone')
+      .sort({ interakt_reply_at: -1, createdAt: -1 })
+      .lean()
+  ]);
+
+  const srReliefOrderIds = srReliefFollowups.map(f => f.order_id).filter(Boolean);
+  const smxReliefOrderIds = smxReliefFollowups.map(f => f.order_id).filter(Boolean);
+
+  const [srReliefOrders, smxReliefOrders] = await Promise.all([
+    srReliefOrderIds.length > 0
+      ? ShiprocketOrder.find({ _id: { $in: srReliefOrderIds } }).select('order_id billing_customer_name billing_phone lead_id department').lean()
+      : Promise.resolve([]),
+    smxReliefOrderIds.length > 0
+      ? ShipmaxxOrder.find({
+          $or: [
+            { _id: { $in: smxReliefOrderIds.filter(id => String(id).match(/^[0-9a-f]{24}$/i)).map(id => new mongoose.Types.ObjectId(id)) } },
+            { order_id: { $in: smxReliefOrderIds } }
+          ]
+        }).select('order_id billing_customer_name billing_phone lead_id').populate('lead_id', 'name phone department').lean()
+      : Promise.resolve([])
+  ]);
+
+  const val = { srReliefFollowups, smxReliefFollowups, verReliefRecords, srReliefOrders, smxReliefOrders, replyOrders };
+  cache.set('support_relief_replies_bundle', val, 60, 180);
+  return val;
+};
+
+const getGlobalReliefAndRepliesBundle = async () => {
+  const cached = cache.get('support_relief_replies_bundle');
+  if (cached && cached.value) {
+    if (cached.isStale && !reliefRepliesRefreshPromise) {
+      reliefRepliesRefreshPromise = fetchReliefAndRepliesBundle().catch(() => null).finally(() => { reliefRepliesRefreshPromise = null; });
+    }
+    return cached.value;
+  }
+  return fetchReliefAndRepliesBundle();
+};
 
 export const getSupportDashboardStats = async ({
   month,
@@ -70,13 +124,20 @@ export const getSupportDashboardStats = async ({
     endDate = new Date(Date.UTC(y, m + 1, 0, 23, 59, 59, 999) - IST_OFFSET);
   }
 
-  // 2. Fetch Active Staff & Doctors dynamically from DB
-  const [activeDoctors, allSupportStaff, reorderSettingsDoc, distinctDepts] = await Promise.all([
-    User.find({ role: 'doctor', isDeleted: false }).select('_id name phone specialization').lean(),
-    User.find({ role: 'support', isDeleted: false }).select('_id name phone').lean(),
-    FollowupCommissionSettings.findOne().sort({ createdAt: -1 }).lean(),
-    Lead.distinct('department')
-  ]);
+  // 2. Fetch Active Staff & Doctors dynamically from DB (cached 120s to avoid full Lead.distinct scan)
+  let metaTuple = cache.get('support_meta_tuple');
+  let activeDoctors, allSupportStaff, reorderSettingsDoc, distinctDepts;
+  if (metaTuple && !metaTuple.isStale && metaTuple.value) {
+    [activeDoctors, allSupportStaff, reorderSettingsDoc, distinctDepts] = metaTuple.value;
+  } else {
+    [activeDoctors, allSupportStaff, reorderSettingsDoc, distinctDepts] = await Promise.all([
+      User.find({ role: 'doctor', isDeleted: false }).select('_id name phone specialization').lean(),
+      User.find({ role: 'support', isDeleted: false }).select('_id name phone').lean(),
+      FollowupCommissionSettings.findOne().sort({ createdAt: -1 }).lean(),
+      Lead.distinct('department')
+    ]);
+    cache.set('support_meta_tuple', [activeDoctors, allSupportStaff, reorderSettingsDoc, distinctDepts], 120, 300);
+  }
 
   const reorderSettings = reorderSettingsDoc || { reorder_commission_amount: 150, reorder_commission_percent: 5, commission_type: 'flat' };
   const benchmarkRatePercent = (targetRate && !isNaN(Number(targetRate))) ? Number(targetRate) : (reorderSettings.target_reorder_rate || 75);
@@ -166,7 +227,73 @@ export const getSupportDashboardStats = async ({
   const includeSmx = !platform || platform === 'all' || platform === 'shipmaxx';
   const includeSr = platform === 'all' || platform === 'shiprocket';
 
-  const [smxDelivered, srDelivered, lastSmxDelivered, lastSrDelivered, returningSmxDelivered] = await Promise.all([
+  const periodOrderFilter = {
+    createdAt: { $gte: startDate, $lte: endDate },
+    is_manual_bill: { $ne: true }
+  };
+
+  if (effectiveStaffId) {
+    const sOid = new mongoose.Types.ObjectId(effectiveStaffId);
+    periodOrderFilter.$and = [
+      {
+        $or: [
+          { support_staff: sOid },
+          { verified_by: sOid },
+          { created_by: sOid },
+          { task_created_by: sOid }
+        ]
+      }
+    ];
+  }
+
+  const todayDateStr = nowIst.toISOString().slice(0, 10);
+  const isSupervisionAll = !isSupportOnly && !effectiveStaffId;
+  const todayStart = new Date(Date.UTC(nowIst.getUTCFullYear(), nowIst.getUTCMonth(), nowIst.getUTCDate()) - IST_OFFSET);
+  const todayEnd = new Date(todayStart.getTime() + 86400000 - 1);
+  const monthStart = new Date(Date.UTC(nowIst.getUTCFullYear(), nowIst.getUTCMonth(), 1) - IST_OFFSET);
+
+  const dailyTargetPromise = (() => {
+    if (isSupervisionAll) {
+      const supportIds = (allSupportStaff || []).map(s => s._id);
+      return Promise.all([
+        StaffTarget.find({ user: { $in: supportIds }, date: todayDateStr }).lean(),
+        Verification.countDocuments({ isDeleted: false, createdAt: { $gte: todayStart, $lte: todayEnd } }),
+        Verification.countDocuments({ isDeleted: false, createdAt: { $gte: monthStart, $lte: todayEnd } }),
+        Task.countDocuments({ status: 'pending', isDeleted: false }),
+        Lead.countDocuments({ isDeleted: false, createdAt: { $gte: todayStart, $lte: todayEnd } })
+      ]);
+    }
+    const targetStaffId = effectiveStaffId || (user?._id ? String(user._id) : (user?.id ? String(user.id) : null));
+    const targetStaffOid = targetStaffId && mongoose.isValidObjectId(targetStaffId) ? new mongoose.Types.ObjectId(targetStaffId) : null;
+    if (!targetStaffOid) return Promise.resolve([null, 0, 0, 0, 0]);
+    const verifStaffQuery = {
+      $or: [{ assignedTo: targetStaffOid }, { verifiedBy: targetStaffOid }, { createdBy: targetStaffOid }],
+      isDeleted: false
+    };
+    const taskStaffQuery = {
+      $or: [{ assignedTo: targetStaffOid }, { createdBy: targetStaffOid }],
+      status: 'pending',
+      isDeleted: false
+    };
+    const leadStaffQuery = {
+      $or: [{ assignedTo: targetStaffOid }, { createdBy: targetStaffOid }],
+      isDeleted: false
+    };
+    return Promise.all([
+      StaffTarget.findOne({ user: targetStaffOid, date: todayDateStr }).lean(),
+      Verification.countDocuments({ ...verifStaffQuery, createdAt: { $gte: todayStart, $lte: todayEnd } }),
+      Verification.countDocuments({ ...verifStaffQuery, createdAt: { $gte: monthStart, $lte: todayEnd } }),
+      Task.countDocuments(taskStaffQuery),
+      Lead.countDocuments({ ...leadStaffQuery, createdAt: { $gte: todayStart, $lte: todayEnd } })
+    ]);
+  })();
+
+  const [
+    smxDelivered, srDelivered, lastSmxDelivered, lastSrDelivered, returningSmxDelivered,
+    reliefRepliesBundle,
+    periodSMX, periodSR, immutableCommissions,
+    dailyTargetTuple
+  ] = await Promise.all([
     includeSmx ? ShipmaxxOrder.find(deliveredQuery)
       .select('_id order_id awb_code billing_customer_name billing_phone sub_total delivered_at createdAt status_updated_at support_staff lead_id source_order_id platform order_items')
       .populate('lead_id', 'department name phone')
@@ -185,7 +312,17 @@ export const getSupportDashboardStats = async ({
       .lean() : Promise.resolve([]),
     includeSmx ? ShipmaxxOrder.find(returningCohortQuery)
       .select('_id order_id billing_phone')
-      .lean() : Promise.resolve([])
+      .lean() : Promise.resolve([]),
+    getGlobalReliefAndRepliesBundle(),
+    includeSmx ? ShipmaxxOrder.find(periodOrderFilter).select('_id order_id awb_code status sub_total billing_customer_name billing_phone createdAt delivered_at platform courier_name rto_verification_action courier_reason source_order_id order_items').lean() : Promise.resolve([]),
+    includeSr ? ShiprocketOrder.find(periodOrderFilter).select('_id order_id awb_code status sub_total billing_customer_name billing_phone createdAt delivered_at platform courier_name rto_verification_action courier_reason source_order_id order_items').lean() : Promise.resolve([]),
+    CommissionRecord.find({
+      commission_role: 'reorder',
+      entry_type: 'credit',
+      ...(effectiveStaffId ? { staff_id: new mongoose.Types.ObjectId(effectiveStaffId) } : {}),
+      createdAt: { $gte: startDate, $lte: endDate }
+    }).lean(),
+    dailyTargetPromise
   ]);
 
   let allDelivered = [...smxDelivered, ...srDelivered];
@@ -347,34 +484,10 @@ export const getSupportDashboardStats = async ({
   };
   const reliefLists = { high: [], moderate: [], low: [] };
 
-  // Fetch all recorded clinical relief evaluations across collections:
-  // 1) Shiprocket completed followups with recorded relief
-  // 2) Shipmaxx followups with relief or clinical notes
-  // 3) Doctor / Verification consultations with recorded relief
-  const [srReliefFollowups, smxReliefFollowups, verReliefRecords] = await Promise.all([
-    ShiprocketFollowup.find({ relief_percentage: { $ne: null, $gte: 0 } }).lean(),
-    ShipmaxxFollowup.find({
-      $or: [
-        { relief_percentage: { $ne: null, $gte: 0 } },
-        { notes: { $regex: /(aram|fayda|relief)/i } }
-      ]
-    }).lean(),
-    Verification.find({ relief_percentage: { $ne: null, $gte: 0 } }).populate('lead', 'name phone department').lean()
-  ]);
+  // Use relief evaluations already fetched/cached in parallel
+  const { srReliefFollowups, smxReliefFollowups, verReliefRecords, srReliefOrders, smxReliefOrders, replyOrders } = reliefRepliesBundle;
 
-  // Map order details for SR followups
-  const srReliefOrderIds = srReliefFollowups.map(f => f.order_id).filter(Boolean);
-  const srReliefOrders = srReliefOrderIds.length > 0 ? await ShiprocketOrder.find({ _id: { $in: srReliefOrderIds } }).select('order_id billing_customer_name billing_phone lead_id department').lean() : [];
   const srReliefOrderMap = new Map(srReliefOrders.map(o => [String(o._id), o]));
-
-  // Map order details for SMX followups
-  const smxReliefOrderIds = smxReliefFollowups.map(f => f.order_id).filter(Boolean);
-  const smxReliefOrders = smxReliefOrderIds.length > 0 ? await ShipmaxxOrder.find({
-    $or: [
-      { _id: { $in: smxReliefOrderIds.filter(id => id.match(/^[0-9a-f]{24}$/i)).map(id => new mongoose.Types.ObjectId(id)) } },
-      { order_id: { $in: smxReliefOrderIds } }
-    ]
-  }).select('order_id billing_customer_name billing_phone lead_id').populate('lead_id', 'name phone department').lean() : [];
   const smxReliefOrderMap = new Map();
   smxReliefOrders.forEach(o => {
     smxReliefOrderMap.set(String(o._id), o);
@@ -468,38 +581,7 @@ export const getSupportDashboardStats = async ({
     fu5: stageReliefSums[5].count > 0 ? Math.round(stageReliefSums[5].sum / stageReliefSums[5].count) : 85,
   };
 
-  // 7. End-to-End Re-Verification & Re-Order Tracking
-  // Query all orders created in this period to identify repeat bookings
-  const periodOrderFilter = {
-    createdAt: { $gte: startDate, $lte: endDate },
-    is_manual_bill: { $ne: true }
-  };
-
-  if (effectiveStaffId) {
-    const sOid = new mongoose.Types.ObjectId(effectiveStaffId);
-    periodOrderFilter.$and = [
-      {
-        $or: [
-          { support_staff: sOid },
-          { verified_by: sOid },
-          { created_by: sOid },
-          { task_created_by: sOid }
-        ]
-      }
-    ];
-  }
-
-  const [periodSMX, periodSR, immutableCommissions] = await Promise.all([
-    includeSmx ? ShipmaxxOrder.find(periodOrderFilter).select('_id order_id awb_code status sub_total billing_customer_name billing_phone createdAt delivered_at platform courier_name rto_verification_action courier_reason source_order_id order_items').lean() : Promise.resolve([]),
-    includeSr ? ShiprocketOrder.find(periodOrderFilter).select('_id order_id awb_code status sub_total billing_customer_name billing_phone createdAt delivered_at platform courier_name rto_verification_action courier_reason source_order_id order_items').lean() : Promise.resolve([]),
-    CommissionRecord.find({
-      commission_role: 'reorder',
-      entry_type: 'credit',
-      ...(effectiveStaffId ? { staff_id: new mongoose.Types.ObjectId(effectiveStaffId) } : {}),
-      createdAt: { $gte: startDate, $lte: endDate }
-    }).lean()
-  ]);
-
+  // 7. End-to-End Re-Verification & Re-Order Tracking (already fetched in parallel)
   const rawPeriodOrders = [...periodSMX, ...periodSR];
 
   // A repeat order in this period is identified by:
@@ -636,14 +718,7 @@ export const getSupportDashboardStats = async ({
     }
   };
 
-  // Fetch all orders with incoming WhatsApp keyword replies
-  const replyOrders = await ShipmaxxOrder.find({
-    interakt_reply_text: { $exists: true, $ne: null }
-  })
-    .select('order_id billing_customer_name billing_phone interakt_reply_text interakt_reply_at delivered_at createdAt lead_id')
-    .populate('lead_id', 'department name phone')
-    .sort({ interakt_reply_at: -1, createdAt: -1 })
-    .lean();
+  // Process WhatsApp replies already fetched in parallel
 
   replyOrders.forEach(o => {
     const text = (o.interakt_reply_text || '').toLowerCase().trim();
@@ -701,14 +776,7 @@ export const getSupportDashboardStats = async ({
   const migraineDelivered = allDelivered.filter(o => o.lead_id?.department === 'migraine').length;
   const pilesDelivered = allDelivered.filter(o => o.lead_id?.department === 'piles').length;
 
-  // 11. Daily Target & Verification Metrics for Support Staff
-  const todayDateStr = nowIst.toISOString().slice(0, 10);
-  const isSupervisionAll = !isSupportOnly && !effectiveStaffId;
-
-  const todayStart = new Date(Date.UTC(nowIst.getUTCFullYear(), nowIst.getUTCMonth(), nowIst.getUTCDate()) - IST_OFFSET);
-  const todayEnd = new Date(todayStart.getTime() + 86400000 - 1);
-  const monthStart = new Date(Date.UTC(nowIst.getUTCFullYear(), nowIst.getUTCMonth(), 1) - IST_OFFSET);
-
+  // 11. Daily Target & Verification Metrics for Support Staff (already fetched in parallel)
   let targetDoc = null;
   let dTarget = 0;
   let todayVerifCount = 0;
@@ -717,66 +785,20 @@ export const getSupportDashboardStats = async ({
   let todayLeadsCount = 0;
 
   if (isSupervisionAll) {
-    const supportIds = (allSupportStaff || []).map(s => s._id);
-    const [targets, tCount, mCount, pTasks, tLeads] = await Promise.all([
-      StaffTarget.find({ user: { $in: supportIds }, date: todayDateStr }).lean(),
-      Verification.countDocuments({ isDeleted: false, createdAt: { $gte: todayStart, $lte: todayEnd } }),
-      Verification.countDocuments({ isDeleted: false, createdAt: { $gte: monthStart, $lte: todayEnd } }),
-      Task.countDocuments({ status: 'pending', isDeleted: false }),
-      Lead.countDocuments({ isDeleted: false, createdAt: { $gte: todayStart, $lte: todayEnd } })
-    ]);
-
+    const [targets, tCount, mCount, pTasks, tLeads] = dailyTargetTuple;
     dTarget = (targets || []).reduce((sum, t) => sum + (t.target || 0), 0);
     todayVerifCount = tCount;
     monthVerifCount = mCount;
     pendingTasksCount = pTasks;
     todayLeadsCount = tLeads;
   } else {
-    const targetStaffId = effectiveStaffId || (user?._id ? String(user._id) : (user?.id ? String(user.id) : null));
-    const targetStaffOid = targetStaffId && mongoose.isValidObjectId(targetStaffId) ? new mongoose.Types.ObjectId(targetStaffId) : null;
-
-    if (targetStaffOid) {
-      const verifStaffQuery = {
-        $or: [
-          { assignedTo: targetStaffOid },
-          { verifiedBy: targetStaffOid },
-          { createdBy: targetStaffOid }
-        ],
-        isDeleted: false
-      };
-
-      const taskStaffQuery = {
-        $or: [
-          { assignedTo: targetStaffOid },
-          { createdBy: targetStaffOid }
-        ],
-        status: 'pending',
-        isDeleted: false
-      };
-
-      const leadStaffQuery = {
-        $or: [
-          { assignedTo: targetStaffOid },
-          { createdBy: targetStaffOid }
-        ],
-        isDeleted: false
-      };
-
-      const [tDoc, tCount, mCount, pTasks, tLeads] = await Promise.all([
-        StaffTarget.findOne({ user: targetStaffOid, date: todayDateStr }).lean(),
-        Verification.countDocuments({ ...verifStaffQuery, createdAt: { $gte: todayStart, $lte: todayEnd } }),
-        Verification.countDocuments({ ...verifStaffQuery, createdAt: { $gte: monthStart, $lte: todayEnd } }),
-        Task.countDocuments(taskStaffQuery),
-        Lead.countDocuments({ ...leadStaffQuery, createdAt: { $gte: todayStart, $lte: todayEnd } })
-      ]);
-
-      targetDoc = tDoc;
-      dTarget = targetDoc?.target || 0;
-      todayVerifCount = tCount;
-      monthVerifCount = mCount;
-      pendingTasksCount = pTasks;
-      todayLeadsCount = tLeads;
-    }
+    const [tDoc, tCount, mCount, pTasks, tLeads] = dailyTargetTuple;
+    targetDoc = tDoc;
+    dTarget = targetDoc?.target || 0;
+    todayVerifCount = tCount;
+    monthVerifCount = mCount;
+    pendingTasksCount = pTasks;
+    todayLeadsCount = tLeads;
   }
 
   const dDone = todayVerifCount;

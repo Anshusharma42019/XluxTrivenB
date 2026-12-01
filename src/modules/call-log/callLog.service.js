@@ -305,17 +305,18 @@ export const syncCallLogs = async (staffId, logs = []) => {
 export const getCallingStats = async ({ startDate, endDate, department, staffId }) => {
   const match = {};
 
-  if (startDate || endDate) {
+  const isValidDate = (d) => d && d !== 'undefined' && d !== 'null';
+  if (isValidDate(startDate) || isValidDate(endDate)) {
     match.timestamp = {};
-    if (startDate) match.timestamp.$gte = new Date(startDate);
-    if (endDate) match.timestamp.$lte = new Date(endDate);
+    if (isValidDate(startDate)) match.timestamp.$gte = new Date(startDate);
+    if (isValidDate(endDate)) match.timestamp.$lte = new Date(endDate);
   }
 
-  if (department && department !== 'all') {
+  if (department && department !== 'all' && department !== 'undefined' && department !== 'null') {
     match.department = department;
   }
 
-  if (staffId) {
+  if (staffId && staffId !== 'undefined' && staffId !== 'null') {
     match.staffId = new mongoose.Types.ObjectId(staffId);
   }
 
@@ -552,16 +553,17 @@ export const getCallingStats = async ({ startDate, endDate, department, staffId 
 export const getCallLogs = async ({ page = 1, limit = 50, staffId, department, callType, status, search, isDuplicate, startDate, endDate }) => {
   const query = {};
 
-  if (staffId) query.staffId = staffId;
-  if (department && department !== 'all') query.department = department;
-  if (callType && callType !== 'all') query.callType = callType;
-  if (status && status !== 'all') query.status = status;
-  if (isDuplicate !== undefined) query.isDuplicate = isDuplicate === 'true' || isDuplicate === true;
+  if (staffId && staffId !== 'undefined' && staffId !== 'null') query.staffId = staffId;
+  if (department && department !== 'all' && department !== 'undefined' && department !== 'null') query.department = department;
+  if (callType && callType !== 'all' && callType !== 'undefined' && callType !== 'null') query.callType = callType;
+  if (status && status !== 'all' && status !== 'undefined' && status !== 'null') query.status = status;
+  if (isDuplicate !== undefined && isDuplicate !== 'undefined') query.isDuplicate = isDuplicate === 'true' || isDuplicate === true;
 
-  if (startDate || endDate) {
+  const isValidDate = (d) => d && d !== 'undefined' && d !== 'null';
+  if (isValidDate(startDate) || isValidDate(endDate)) {
     query.timestamp = {};
-    if (startDate) query.timestamp.$gte = new Date(startDate);
-    if (endDate) query.timestamp.$lte = new Date(endDate);
+    if (isValidDate(startDate)) query.timestamp.$gte = new Date(startDate);
+    if (isValidDate(endDate)) query.timestamp.$lte = new Date(endDate);
   }
 
   if (search && search.trim()) {

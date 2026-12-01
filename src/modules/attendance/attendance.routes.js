@@ -1,6 +1,7 @@
 import express from 'express';
 import auth from '../../middleware/auth.js';
 import validate from '../../middleware/validate.js';
+import { cacheMiddleware } from '../../middleware/cache.js';
 import * as attendanceValidation from './attendance.validation.js';
 import attendanceController from './attendance.controller.js';
 
@@ -33,6 +34,7 @@ router.get(
 router.get(
   '/me',
   auth('admin', 'manager', 'sales', 'doctor', 'support', 'logistics'),
+  cacheMiddleware(30),
   validate(attendanceValidation.getMyAttendance),
   attendanceController.getMyAttendance
 );
@@ -41,6 +43,7 @@ router.get(
 router.get(
   '/',
   auth('admin', 'manager'),
+  cacheMiddleware(30),
   validate(attendanceValidation.getAttendance),
   attendanceController.getAllAttendance
 );

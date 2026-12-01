@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 import auth from '../../middleware/auth.js';
 import requireCheckedIn from '../../middleware/requireCheckedIn.js';
 import departmentFilter from '../../middleware/departmentFilter.js';
+import { cacheMiddleware } from '../../middleware/cache.js';
 import Verification from './verification.model.js';
 import Lead from '../lead/lead.model.js';
 import User from '../user/user.model.js';
@@ -14,7 +15,7 @@ import { appendOrderChain } from '../commission/orderChain.service.js';
 
 const router = express.Router();
 
-router.get('/', auth('admin', 'manager', 'sales', 'support', 'staff'), departmentFilter, async (req, res) => {
+router.get('/', auth('admin', 'manager', 'sales', 'support', 'staff'), departmentFilter, cacheMiddleware(30), async (req, res) => {
   try {
     const query = { status: { $nin: ['verified', 'dispatch', 'dispatched', 'on_hold'] }, isDeleted: { $ne: true } };
     if (req.query.department) {
@@ -454,7 +455,7 @@ router.post('/repair', auth('admin', 'manager', 'sales', 'support', 'staff'), de
   }
 });
 
-router.get('/on-hold', auth('admin', 'manager', 'sales', 'support', 'staff'), departmentFilter, async (req, res) => {
+router.get('/on-hold', auth('admin', 'manager', 'sales', 'support', 'staff'), departmentFilter, cacheMiddleware(30), async (req, res) => {
   try {
     const Lead = (await import('../lead/lead.model.js')).default;
 

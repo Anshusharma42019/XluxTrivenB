@@ -75,6 +75,9 @@ taskSchema.index({ assignedTo: 1, last_action_at: -1, status: 1 });
 taskSchema.index({ next_call_at: 1, status: 1 });
 taskSchema.index({ lead: 1 });
 taskSchema.index({ lead: 1, isDeleted: 1 });
+taskSchema.index({ createdAt: -1 });
+taskSchema.index({ updatedAt: -1 });
+taskSchema.index({ status: 1, createdAt: -1 });
 
 taskSchema.set('toJSON', {
   transform: (doc, ret) => { delete ret.__v; return ret; },
