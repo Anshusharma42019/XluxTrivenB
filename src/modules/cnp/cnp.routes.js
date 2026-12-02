@@ -6,6 +6,7 @@ import departmentFilter from '../../middleware/departmentFilter.js';
 import { cacheMiddleware } from '../../middleware/cache.js';
 import Cnp from './cnp.model.js';
 import CallAgain from '../callagain/callagain.model.js';
+import Lead from '../lead/lead.model.js';
 
 const router = express.Router();
 
@@ -44,17 +45,32 @@ router.get('/button-replies', auth('admin', 'manager', 'sales', 'support'), depa
       baseQuery.$or = [{ department: { $in: req.userDepartments } }, { department: null }];
     }
 
+    const replyRegex = /डॉक्टर से बात करनी है|अभी जानकारी चाहिए|कॉल बैक करें/;
+    const matchedLeads = await Lead.find({
+      'notes.text': replyRegex,
+      isDeleted: { $ne: true },
+      status: { $ne: 'closed_lost' },
+    })
+      .select('_id name phone status problem address houseNo cityVillage postOffice landmark district state pincode department notes hasUnreadReply updatedAt')
+      .lean();
+
+    if (matchedLeads.length === 0) {
+      return res.json({ status: 200, data: [] });
+    }
+
+    const leadMap = new Map(matchedLeads.map((l) => [String(l._id), l]));
+    const leadIds = matchedLeads.map((l) => l._id);
+
     const [cnpRecords, callAgainRecords] = await Promise.all([
-      Cnp.find(baseQuery)
+      Cnp.find({ ...baseQuery, lead: { $in: leadIds } })
         .populate('assignedTo', 'name email departments')
-        .populate('lead', 'name phone status problem address houseNo cityVillage postOffice landmark district state pincode department notes hasUnreadReply')
         .lean(),
       CallAgain.find({
         ...baseQuery,
+        lead: { $in: leadIds },
         status: { $nin: ['done', 'completed', 'archived', 'closed_lost', 'converted'] },
       })
         .populate('assignedTo', 'name email departments')
-        .populate('lead', 'name phone status problem address houseNo cityVillage postOffice landmark district state pincode department notes hasUnreadReply')
         .lean(),
     ]);
 
@@ -63,14 +79,15 @@ router.get('/button-replies', auth('admin', 'manager', 'sales', 'support'), depa
 
     const collect = (records, sourceTab) => {
       for (const r of records) {
-        if (!r.lead || r.lead.status === 'closed_lost') continue;
-        const leadKey = String(r.lead._id);
-        if (seenLeads.has(leadKey)) continue;
-        const match = extractMatchingButtonReply(r.lead);
+        const leadKey = String(r.lead);
+        const leadDoc = leadMap.get(leadKey);
+        if (!leadDoc || seenLeads.has(leadKey)) continue;
+        const match = extractMatchingButtonReply(leadDoc);
         if (!match) continue;
         seenLeads.add(leadKey);
         results.push({
           ...r,
+          lead: leadDoc,
           sourceTab,
           replyText: match.replyText,
           replyAt: match.replyAt,

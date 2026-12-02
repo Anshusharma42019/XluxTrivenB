@@ -48,11 +48,9 @@ export const bulkMessageQueue = {
 const processJob = async (data) => {
   const { batchId, leadId, templateName, phone, name } = data;
   
-  // The Interakt templates for this org only expect 1 body variable (e.g. {{1}} = Customer Name).
-  // Passing more causes a 400 Bad Request error from Interakt.
-  const bodyValues = [
-    name || 'Customer'
-  ];
+  // The Interakt templates for this org only expect 1 body variable (e.g. {{1}} = Customer Name),
+  // except 0-variable templates like 'weekly'. Passing mismatched variables causes delivery failure on Interakt.
+  const bodyValues = templateName === 'weekly' ? [] : [name || 'Customer'];
 
   try {
     await sendWhatsAppMessage({ 

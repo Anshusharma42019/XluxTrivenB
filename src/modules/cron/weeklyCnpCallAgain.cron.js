@@ -56,64 +56,81 @@ export const processWeeklyCnpAndCallAgain = async () => {
       ],
     };
 
-    const [cnpRecords, callAgainRecords] = await Promise.all([
-      Cnp.find(weeklyEligibility)
-        .populate('lead', 'name phone status doNotContact isDeleted isArchived')
-        .lean(),
-      CallAgain.find({
-        ...weeklyEligibility,
-        status: { $nin: ['done', 'completed', 'archived', 'closed_lost', 'converted'] },
-      })
-        .populate('lead', 'name phone status doNotContact isDeleted isArchived')
-        .lean(),
-    ]);
+    const BATCH_SIZE = 100;
 
-    const targets = [
-      ...cnpRecords.map((r) => ({ model: Cnp, source: 'CNP', record: r })),
-      ...callAgainRecords.map((r) => ({ model: CallAgain, source: 'CallAgain', record: r })),
-    ];
+    const processModelInBatches = async (Model, extraFilter, source) => {
+      let lastId = null;
+      while (true) {
+        const query = {
+          ...weeklyEligibility,
+          ...extraFilter,
+          ...(lastId ? { _id: { $gt: lastId } } : {}),
+        };
+        const records = await Model.find(query)
+          .sort({ _id: 1 })
+          .limit(BATCH_SIZE)
+          .populate('lead', 'name phone status doNotContact isDeleted isArchived')
+          .lean();
 
-    for (const { model, source, record } of targets) {
-      const lead = record.lead;
-      if (!isEligibleLead(lead)) {
-        skipped++;
-        continue;
+        if (!records.length) break;
+        lastId = records[records.length - 1]._id;
+
+        for (const record of records) {
+          const lead = record.lead;
+          if (!isEligibleLead(lead)) {
+            skipped++;
+            continue;
+          }
+
+          const cleanPhone = normalizePhone(lead.phone);
+          if (!cleanPhone || sentPhones.has(cleanPhone)) {
+            skipped++;
+            continue;
+          }
+
+          try {
+            await sendWhatsAppMessage({
+              phone: lead.phone,
+              templateName,
+              languageCode: process.env.INTERAKT_WEEKLY_LANG || 'en',
+              bodyValues: [],
+            });
+
+            const now = new Date();
+            sentPhones.add(cleanPhone);
+
+            await Promise.all([
+              Model.updateOne({ _id: record._id }, { $set: { lastWeeklyMessageAt: now } }),
+              Lead.updateOne(
+                { _id: lead._id },
+                { $set: { lastWhatsAppMessagedAt: now, lastMessageWasBulk: true } }
+              ),
+            ]);
+
+            sent++;
+            console.log(`[WeeklyCron] Sent '${templateName}' to ${cleanPhone} (${source})`);
+          } catch (err) {
+            failed++;
+            const errData = err?.response?.data;
+            const errStr = JSON.stringify(errData || err.message || '');
+            console.error(`[WeeklyCron] Failed for ${cleanPhone} (${source}):`, errData || err.message);
+            if (/wallet|sufficient balance|recharge/i.test(errStr)) {
+              console.warn('[WeeklyCron] Interakt wallet balance insufficient — stopping current batch.');
+              return;
+            }
+          }
+
+          await sleep(SEND_DELAY_MS);
+        }
       }
+    };
 
-      const cleanPhone = normalizePhone(lead.phone);
-      if (!cleanPhone || sentPhones.has(cleanPhone)) {
-        skipped++;
-        continue;
-      }
-
-      try {
-        await sendWhatsAppMessage({
-          phone: lead.phone,
-          templateName,
-          languageCode: process.env.INTERAKT_WEEKLY_LANG || 'en',
-          bodyValues: [lead.name || 'Customer'],
-        });
-
-        const now = new Date();
-        sentPhones.add(cleanPhone);
-
-        await Promise.all([
-          model.updateOne({ _id: record._id }, { $set: { lastWeeklyMessageAt: now } }),
-          Lead.updateOne(
-            { _id: lead._id },
-            { $set: { lastWhatsAppMessagedAt: now, lastMessageWasBulk: true } }
-          ),
-        ]);
-
-        sent++;
-        console.log(`[WeeklyCron] Sent '${templateName}' to ${cleanPhone} (${source})`);
-      } catch (err) {
-        failed++;
-        console.error(`[WeeklyCron] Failed for ${cleanPhone} (${source}):`, err?.response?.data || err.message);
-      }
-
-      await sleep(SEND_DELAY_MS);
-    }
+    await processModelInBatches(Cnp, {}, 'CNP');
+    await processModelInBatches(
+      CallAgain,
+      { status: { $nin: ['done', 'completed', 'archived', 'closed_lost', 'converted'] } },
+      'CallAgain'
+    );
 
     console.log(`[WeeklyCron] Completed — sent: ${sent}, skipped: ${skipped}, failed: ${failed}`);
     return { sent, skipped, failed };

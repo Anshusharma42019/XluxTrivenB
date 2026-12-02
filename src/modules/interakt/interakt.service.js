@@ -208,18 +208,24 @@ export const sendWhatsAppMessage = async ({ phone, messageText, bodyValues, temp
   const template = templateName || process.env.INTERAKT_WA_TEMPLATE || 'hello_world';
 
   // Accept either a pre-built bodyValues array or a single messageText string
-  const finalBodyValues = Array.isArray(bodyValues) ? bodyValues : [messageText];
+  const finalBodyValues = Array.isArray(bodyValues)
+    ? bodyValues
+    : (messageText !== undefined && messageText !== null ? [messageText] : []);
+
+  const templatePayload = {
+    name: template,
+    languageCode,
+  };
+  if (finalBodyValues.length > 0) {
+    templatePayload.bodyValues = finalBodyValues;
+  }
 
   const payload = {
     countryCode: `+${countryCode}`,
     phoneNumber: cleanPhone,
     callbackData: 'crm_outbound',
     type: 'Template',
-    template: {
-      name: template,
-      languageCode,
-      bodyValues: finalBodyValues,
-    },
+    template: templatePayload,
   };
 
   const response = await axios.post('https://api.interakt.ai/v1/public/message/', payload, { headers: getHeaders() });
