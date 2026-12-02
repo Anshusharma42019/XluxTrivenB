@@ -7,6 +7,7 @@ import ApiError from "./utils/ApiError.js";
 import routes from "./routes/index.js";
 import { webhook } from "./modules/shiprocket/shiprocket.controller.js";
 import { shipmaxxWebhook, runCronSyncWebhook } from "./modules/shipmaxx/shipmaxx.controller.js";
+import { processWeeklyCnpAndCallAgain } from "./modules/cron/weeklyCnpCallAgain.cron.js";
 import { cacheInvalidatorMiddleware } from "./middleware/cache.js";
 
 const app = express();
@@ -81,6 +82,14 @@ app.post("/api/v1/webhook/shipmaxx", shipmaxxWebhook);
 app.get("/cron/shipmaxx-sync", runCronSyncWebhook);
 app.get("/api/shipmaxx/cron/shipmaxx-sync", runCronSyncWebhook);
 app.get("/api/v1/shipmaxx/cron/shipmaxx-sync", runCronSyncWebhook);
+app.get("/cron/weekly-cnp", async (req, res, next) => {
+  try {
+    const result = await processWeeklyCnpAndCallAgain();
+    res.json({ status: "success", data: result });
+  } catch (err) {
+    next(err);
+  }
+});
 
 // v1 api routes
 app.use(cacheInvalidatorMiddleware);

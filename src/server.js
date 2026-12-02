@@ -5,6 +5,7 @@ import initAttendanceCron from './modules/attendance/attendance.cron.js';
 import initShipmaxxCron from './modules/shipmaxx/shipmaxx.cron.js';
 import initLeadCron from './modules/lead/lead.cron.js';
 import initFollowupCron from './modules/cron/followup.cron.js';
+import initWeeklyCnpCallAgainCron from './modules/cron/weeklyCnpCallAgain.cron.js';
 import './modules/lead/bulkMessageQueue.js'; // Initialize worker
 import smx from './modules/shipmaxx/shipmaxx.service.js';
 import dns from 'dns';
@@ -17,6 +18,7 @@ const initPromise = connectDB().then(() => {
   initShipmaxxCron();
   initLeadCron();
   initFollowupCron();
+  initWeeklyCnpCallAgainCron();
 
   smx.login()
     .then(() => console.log('[ShipMaxx] Token pre-loaded in background'))

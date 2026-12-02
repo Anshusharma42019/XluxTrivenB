@@ -5,8 +5,88 @@ import requireCheckedIn from '../../middleware/requireCheckedIn.js';
 import departmentFilter from '../../middleware/departmentFilter.js';
 import { cacheMiddleware } from '../../middleware/cache.js';
 import Cnp from './cnp.model.js';
+import CallAgain from '../callagain/callagain.model.js';
 
 const router = express.Router();
+
+const TARGET_BUTTON_REPLIES = [
+  'डॉक्टर से बात करनी है',
+  'अभी जानकारी चाहिए',
+  'कॉल बैक करें',
+];
+
+const extractMatchingButtonReply = (lead) => {
+  const notes = lead?.notes || [];
+  for (let i = notes.length - 1; i >= 0; i--) {
+    const n = notes[i];
+    const isInbound = n.direction === 'inbound' || (!n.direction && String(n.text || '').includes('[Interakt Message]'));
+    if (!isInbound) continue;
+    const cleaned = String(n.text || '')
+      .replace(/^\[Interakt Message\]\s*/i, '')
+      .replace(/^\[(?:Button Reply|List Selection)\]\s*/i, '')
+      .trim();
+    if (TARGET_BUTTON_REPLIES.includes(cleaned)) {
+      return { replyText: cleaned, replyAt: n.createdAt || lead.updatedAt };
+    }
+  }
+  return null;
+};
+
+router.get('/button-replies', auth('admin', 'manager', 'sales', 'support'), departmentFilter, cacheMiddleware(15), async (req, res) => {
+  try {
+    const baseQuery = { isDeleted: { $ne: true }, isArchived: { $ne: true } };
+    if (req.query.department) {
+      baseQuery.department = req.query.department;
+      if (['sales', 'support', 'logistics'].includes(req.user.role) && req.userDepartments?.length > 0) {
+        if (!req.userDepartments.includes(req.query.department)) baseQuery.department = 'NOT_ALLOWED';
+      }
+    } else if (['sales', 'support', 'logistics'].includes(req.user.role) && req.userDepartments?.length > 0) {
+      baseQuery.$or = [{ department: { $in: req.userDepartments } }, { department: null }];
+    }
+
+    const [cnpRecords, callAgainRecords] = await Promise.all([
+      Cnp.find(baseQuery)
+        .populate('assignedTo', 'name email departments')
+        .populate('lead', 'name phone status problem address houseNo cityVillage postOffice landmark district state pincode department notes hasUnreadReply')
+        .lean(),
+      CallAgain.find({
+        ...baseQuery,
+        status: { $nin: ['done', 'completed', 'archived', 'closed_lost', 'converted'] },
+      })
+        .populate('assignedTo', 'name email departments')
+        .populate('lead', 'name phone status problem address houseNo cityVillage postOffice landmark district state pincode department notes hasUnreadReply')
+        .lean(),
+    ]);
+
+    const seenLeads = new Set();
+    const results = [];
+
+    const collect = (records, sourceTab) => {
+      for (const r of records) {
+        if (!r.lead || r.lead.status === 'closed_lost') continue;
+        const leadKey = String(r.lead._id);
+        if (seenLeads.has(leadKey)) continue;
+        const match = extractMatchingButtonReply(r.lead);
+        if (!match) continue;
+        seenLeads.add(leadKey);
+        results.push({
+          ...r,
+          sourceTab,
+          replyText: match.replyText,
+          replyAt: match.replyAt,
+        });
+      }
+    };
+
+    collect(cnpRecords, 'CNP');
+    collect(callAgainRecords, 'Call Again');
+
+    results.sort((a, b) => new Date(b.replyAt || 0) - new Date(a.replyAt || 0));
+    res.json({ status: 200, data: results });
+  } catch (e) {
+    res.status(500).json({ status: 500, message: e.message });
+  }
+});
 
 
 
@@ -43,12 +123,14 @@ router.get('/', auth('admin', 'manager', 'sales', 'support'), departmentFilter, 
         query.createdAt = { $gte: new Date(now.getFullYear(), now.getMonth(), 1) };
       }
     }
-    if (req.query.month !== undefined) {
+    if (req.query.month !== undefined && req.query.month !== '' && req.query.month !== 'all') {
       const m = parseInt(req.query.month);
-      const now = new Date();
-      query.createdAt = { $gte: new Date(now.getFullYear(), m, 1), $lt: new Date(now.getFullYear(), m + 1, 1) };
+      if (!Number.isNaN(m)) {
+        const now = new Date();
+        query.createdAt = { $gte: new Date(now.getFullYear(), m, 1), $lt: new Date(now.getFullYear(), m + 1, 1) };
+      }
     }
-    const limitVal = parseInt(req.query.limit) || 200;
+    const limitVal = req.query.month === 'all' && !req.query.limit ? 0 : (parseInt(req.query.limit) || 200);
     const records = await Cnp.find(query)
       .populate('assignedTo', 'name email departments')
       .populate('lead', 'name phone status problem address houseNo cityVillage postOffice landmark district state pincode department')

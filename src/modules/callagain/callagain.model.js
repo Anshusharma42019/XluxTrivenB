@@ -8,6 +8,7 @@ const callAgainSchema = new mongoose.Schema(
     status: { type: String, enum: ['pending', 'contacted', 'interested', 'converted', 'closed_lost', 'done'], default: 'pending' },
     department: { type: String, enum: ['migraine', 'piles'] },
     notes: [{ text: String, createdAt: { type: Date, default: Date.now } }],
+    lastWeeklyMessageAt: { type: Date, default: null },
     isDeleted: { type: Boolean, default: false },
     isArchived: { type: Boolean, default: false },
   },

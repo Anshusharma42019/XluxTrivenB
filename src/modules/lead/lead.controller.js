@@ -227,7 +227,36 @@ const bulkMessage = catchAsync(async (req, res) => {
   if (!status || !templateName) throw new ApiError(httpStatus.BAD_REQUEST, 'Status and templateName are required');
 
   const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  const allLeads = await Lead.find({ status, isDeleted: false }).populate('assignedTo', 'name');
+  let allLeads = await Lead.find({ status, isDeleted: false }).populate('assignedTo', 'name');
+
+  // Include active records from dedicated Cnp / CallAgain collections
+  if (status === 'cnp' || status === 'call_again') {
+    const seenIds = new Set(allLeads.map(l => String(l._id)));
+    if (status === 'cnp') {
+      const { default: Cnp } = await import('../cnp/cnp.model.js');
+      const cnpDocs = await Cnp.find({ isDeleted: { $ne: true }, isArchived: { $ne: true } })
+        .populate({ path: 'lead', populate: { path: 'assignedTo', select: 'name' } });
+      cnpDocs.forEach(doc => {
+        if (doc.lead && !doc.lead.isDeleted && doc.lead.status !== 'closed_lost' && !seenIds.has(String(doc.lead._id))) {
+          seenIds.add(String(doc.lead._id));
+          allLeads.push(doc.lead);
+        }
+      });
+    } else {
+      const { default: CallAgain } = await import('../callagain/callagain.model.js');
+      const caDocs = await CallAgain.find({
+        status: { $nin: ['done', 'completed', 'archived', 'closed_lost', 'converted'] },
+        isDeleted: { $ne: true },
+        isArchived: { $ne: true }
+      }).populate({ path: 'lead', populate: { path: 'assignedTo', select: 'name' } });
+      caDocs.forEach(doc => {
+        if (doc.lead && !doc.lead.isDeleted && doc.lead.status !== 'closed_lost' && !seenIds.has(String(doc.lead._id))) {
+          seenIds.add(String(doc.lead._id));
+          allLeads.push(doc.lead);
+        }
+      });
+    }
+  }
   
   const eligibleLeads = [];
   const excludedLeads = [];
