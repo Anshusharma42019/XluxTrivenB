@@ -2,6 +2,7 @@ import cron from 'node-cron';
 import Cnp from '../cnp/cnp.model.js';
 import CallAgain from '../callagain/callagain.model.js';
 import Lead from '../lead/lead.model.js';
+import WeeklyMessageLog from './weeklyMessageLog.model.js';
 import { sendWhatsAppMessage } from '../interakt/interakt.service.js';
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
@@ -28,6 +29,12 @@ const isEligibleLead = (lead, sevenDaysAgo) => {
  * that have not received a weekly message in the last 7 days.
  */
 export const processWeeklyCnpAndCallAgain = async () => {
+  const nextRunAt = process.env.INTERAKT_WEEKLY_NEXT_RUN_AT;
+  if (nextRunAt && new Date() < new Date(nextRunAt)) {
+    console.log(`[WeeklyCron] Paused for this week — next run scheduled at ${nextRunAt}`);
+    return { sent: 0, skipped: 0, failed: 0, pausedUntil: nextRunAt };
+  }
+
   const templateName = process.env.INTERAKT_WEEKLY_TEMPLATE;
   if (!templateName) {
     console.warn('[WeeklyCron] INTERAKT_WEEKLY_TEMPLATE is not set in .env — skipping.');
@@ -90,6 +97,17 @@ export const processWeeklyCnpAndCallAgain = async () => {
             continue;
           }
 
+          // Enforce 1 message per phone number per 7 days across ALL leads/records
+          const recentPhoneLog = await WeeklyMessageLog.findOne({
+            phone: cleanPhone,
+            lastSentAt: { $gt: sevenDaysAgo },
+          }).lean();
+          if (recentPhoneLog) {
+            sentPhones.add(cleanPhone);
+            skipped++;
+            continue;
+          }
+
           try {
             await sendWhatsAppMessage({
               phone: lead.phone,
@@ -106,6 +124,11 @@ export const processWeeklyCnpAndCallAgain = async () => {
               Lead.updateOne(
                 { _id: lead._id },
                 { $set: { lastWhatsAppMessagedAt: now, lastMessageWasBulk: true } }
+              ),
+              WeeklyMessageLog.updateOne(
+                { phone: cleanPhone },
+                { $set: { lastSentAt: now, templateName } },
+                { upsert: true }
               ),
             ]);
 
