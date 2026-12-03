@@ -15,10 +15,11 @@ const normalizePhone = (phone = '') => {
   return digits.length >= 10 ? digits.slice(-10) : digits;
 };
 
-const isEligibleLead = (lead) => {
+const isEligibleLead = (lead, sevenDaysAgo) => {
   if (!lead || !lead.phone) return false;
   if (lead.doNotContact || lead.isDeleted || lead.isArchived) return false;
   if (['closed_lost', 'not_interested', 'closed_won', 'converted'].includes(lead.status)) return false;
+  if (lead.lastWhatsAppMessagedAt && new Date(lead.lastWhatsAppMessagedAt) > sevenDaysAgo) return false;
   return true;
 };
 
@@ -57,10 +58,11 @@ export const processWeeklyCnpAndCallAgain = async () => {
     };
 
     const BATCH_SIZE = 100;
+    let walletExhausted = false;
 
     const processModelInBatches = async (Model, extraFilter, source) => {
       let lastId = null;
-      while (true) {
+      while (!walletExhausted) {
         const query = {
           ...weeklyEligibility,
           ...extraFilter,
@@ -69,7 +71,7 @@ export const processWeeklyCnpAndCallAgain = async () => {
         const records = await Model.find(query)
           .sort({ _id: 1 })
           .limit(BATCH_SIZE)
-          .populate('lead', 'name phone status doNotContact isDeleted isArchived')
+          .populate('lead', 'name phone status doNotContact isDeleted isArchived lastWhatsAppMessagedAt')
           .lean();
 
         if (!records.length) break;
@@ -77,7 +79,7 @@ export const processWeeklyCnpAndCallAgain = async () => {
 
         for (const record of records) {
           const lead = record.lead;
-          if (!isEligibleLead(lead)) {
+          if (!isEligibleLead(lead, sevenDaysAgo)) {
             skipped++;
             continue;
           }
@@ -116,6 +118,7 @@ export const processWeeklyCnpAndCallAgain = async () => {
             console.error(`[WeeklyCron] Failed for ${cleanPhone} (${source}):`, errData || err.message);
             if (/wallet|sufficient balance|recharge/i.test(errStr)) {
               console.warn('[WeeklyCron] Interakt wallet balance insufficient — stopping current batch.');
+              walletExhausted = true;
               return;
             }
           }
@@ -126,11 +129,13 @@ export const processWeeklyCnpAndCallAgain = async () => {
     };
 
     await processModelInBatches(Cnp, {}, 'CNP');
-    await processModelInBatches(
-      CallAgain,
-      { status: { $nin: ['done', 'completed', 'archived', 'closed_lost', 'converted'] } },
-      'CallAgain'
-    );
+    if (!walletExhausted) {
+      await processModelInBatches(
+        CallAgain,
+        { status: { $nin: ['done', 'completed', 'archived', 'closed_lost', 'converted'] } },
+        'CallAgain'
+      );
+    }
 
     console.log(`[WeeklyCron] Completed — sent: ${sent}, skipped: ${skipped}, failed: ${failed}`);
     return { sent, skipped, failed };
