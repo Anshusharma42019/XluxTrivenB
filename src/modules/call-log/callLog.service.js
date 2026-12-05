@@ -124,7 +124,21 @@ export const findLeadByPhone = async (cleanDigits) => {
 /**
  * Sync batch of call logs from an employee's Android APK.
  */
-export const syncCallLogs = async (staffId, logs = []) => {
+export const syncCallLogs = async (staffId, logs = [], deviceHealth = null) => {
+  // Always record sync heartbeat / device health when the APK checks in
+  if (staffId) {
+    const healthSet = {
+      'callSyncHealth.lastSyncAt': new Date(),
+    };
+    if (deviceHealth && typeof deviceHealth === 'object') {
+      if (deviceHealth.appVersion !== undefined) healthSet['callSyncHealth.appVersion'] = String(deviceHealth.appVersion);
+      if (deviceHealth.permissionsGranted !== undefined) healthSet['callSyncHealth.permissionsGranted'] = Boolean(deviceHealth.permissionsGranted);
+      if (deviceHealth.pendingQueueCount !== undefined) healthSet['callSyncHealth.pendingQueueCount'] = Number(deviceHealth.pendingQueueCount || 0);
+      if (deviceHealth.officeSimSlot !== undefined) healthSet['callSyncHealth.officeSimSlot'] = String(deviceHealth.officeSimSlot);
+    }
+    User.findByIdAndUpdate(staffId, { $set: healthSet }).catch(() => {});
+  }
+
   if (!Array.isArray(logs) || logs.length === 0) {
     return { synced: 0, skipped: 0, duplicatesFound: 0 };
   }
@@ -133,14 +147,33 @@ export const syncCallLogs = async (staffId, logs = []) => {
   const staffName = staff?.name || 'Staff Member';
   const staffDept = staff?.departments?.[0] || null;
 
+  // Build set of internal staff phone numbers to exclude staff-to-staff calls from customer telemetry
+  const staffUsers = await User.find({
+    isDeleted: { $ne: true },
+    phone: { $exists: true, $nin: [null, ''] },
+  })
+    .select('phone')
+    .lean();
+  const internalPhoneSet = new Set(
+    staffUsers.map((u) => cleanPhone(u.phone)).filter(Boolean)
+  );
+
+  // Sort chronologically (oldest first) so an outgoing callback in the same batch
+  // is processed AFTER the earlier missed call and properly auto-resolves it.
+  const sortedLogs = [...logs].sort((a, b) => {
+    const ta = a?.timestamp ? new Date(a.timestamp).getTime() : 0;
+    const tb = b?.timestamp ? new Date(b.timestamp).getTime() : 0;
+    return ta - tb;
+  });
+
   let syncedCount = 0;
   let skippedCount = 0;
   let duplicateAlerts = 0;
 
-  for (const item of logs) {
+  for (const item of sortedLogs) {
     const rawNumber = String(item.phone || item.phoneNumber || '').trim();
     const cleanNumber = cleanPhone(rawNumber);
-    if (!cleanNumber) {
+    if (!cleanNumber || internalPhoneSet.has(cleanNumber)) {
       skippedCount++;
       continue;
     }
@@ -194,8 +227,30 @@ export const syncCallLogs = async (staffId, logs = []) => {
 
     // 4. Determine status
     let callStatus = matchedLead ? 'processed' : 'unmatched';
+    let resolvedAt = null;
+    let resolvedBy = null;
     if (callType === 'missed') {
-      callStatus = 'missed_pending';
+      // If a newer outgoing or connected incoming call already exists for this phone,
+      // auto-resolve this missed call immediately instead of leaving it pending.
+      const newerCallback = await CallLog.findOne({
+        phoneNumber: cleanNumber,
+        timestamp: { $gt: timestamp },
+        $or: [
+          { callType: 'outgoing' },
+          { callType: 'incoming', duration: { $gt: 0 } },
+        ],
+      })
+        .sort({ timestamp: 1 })
+        .select('staffId timestamp')
+        .lean();
+
+      if (newerCallback) {
+        callStatus = 'missed_resolved';
+        resolvedAt = newerCallback.timestamp;
+        resolvedBy = newerCallback.staffId;
+      } else {
+        callStatus = 'missed_pending';
+      }
     }
 
     // 5. Create CallLog entry
@@ -214,6 +269,8 @@ export const syncCallLogs = async (staffId, logs = []) => {
       isDuplicate,
       duplicateWithStaff,
       status: callStatus,
+      resolvedAt,
+      resolvedBy,
       source: 'android_apk',
     });
 
@@ -223,7 +280,7 @@ export const syncCallLogs = async (staffId, logs = []) => {
     try {
       if (callType === 'outgoing' || (callType === 'incoming' && duration > 0)) {
         await CallLog.updateMany(
-          { phoneNumber: cleanNumber, status: 'missed_pending' },
+          { phoneNumber: cleanNumber, status: 'missed_pending', timestamp: { $lte: timestamp } },
           { $set: { status: 'missed_resolved', resolvedAt: timestamp, resolvedBy: staffId } }
         );
       }
@@ -519,7 +576,7 @@ export const getCallingStats = async ({ startDate, endDate, department, staffId 
   // Populate staff details
   const populatedLeaderboard = await Promise.all(
     staffLeaderboard.map(async (row) => {
-      const user = await User.findById(row._id).select('name employeeId departments avatar role').lean();
+      const user = await User.findById(row._id).select('name employeeId departments avatar role callSyncHealth').lean();
       const dialedCalls = (row.connectedCalls || 0) + (row.cnpCalls || 0);
       const avgDuration = row.connectedCalls > 0 ? Math.round(row.totalTalkTime / row.connectedCalls) : 0;
       return {
@@ -528,6 +585,7 @@ export const getCallingStats = async ({ startDate, endDate, department, staffId 
         employeeId: user?.employeeId || 'N/A',
         departments: user?.departments || [],
         avatar: user?.avatar || null,
+        callSyncHealth: user?.callSyncHealth || null,
         totalCalls: row.totalCalls,
         dialedCalls,
         totalDialAttempts: row.totalDialAttempts || dialedCalls,
@@ -620,19 +678,62 @@ export const getPendingMissedCalls = async ({ page = 1, limit = 30 }) => {
 };
 
 /**
- * Mark a Missed Call as resolved
+ * Mark a Missed Call (and any other pending missed calls for the same number) as resolved
  */
 export const resolveMissedCall = async (logId, resolvedBy) => {
-  return CallLog.findByIdAndUpdate(
+  const now = new Date();
+  const target = await CallLog.findByIdAndUpdate(
     logId,
     {
       $set: {
         status: 'missed_resolved',
-        resolvedAt: new Date(),
+        resolvedAt: now,
         resolvedBy,
       },
     },
     { new: true }
   );
+
+  if (target?.phoneNumber) {
+    await CallLog.updateMany(
+      { phoneNumber: target.phoneNumber, status: 'missed_pending' },
+      {
+        $set: {
+          status: 'missed_resolved',
+          resolvedAt: now,
+          resolvedBy,
+        },
+      }
+    );
+  }
+
+  return target;
+};
+
+/**
+ * Save post-call disposition/notes on a CallLog (and mirror to Lead notes if linked)
+ */
+export const updateCallLogNotes = async (logId, staffId, notes) => {
+  const cleanNotes = String(notes || '').trim();
+  const updated = await CallLog.findByIdAndUpdate(
+    logId,
+    { $set: { notes: cleanNotes } },
+    { new: true }
+  );
+
+  if (updated?.leadId && updated.leadModel === 'Lead' && cleanNotes) {
+    await Lead.findByIdAndUpdate(updated.leadId, {
+      $push: {
+        notes: {
+          text: `[Mobile App Note] ${cleanNotes}`,
+          createdBy: staffId,
+          createdAt: new Date(),
+          direction: updated.callType === 'incoming' ? 'inbound' : 'outbound',
+        },
+      },
+    });
+  }
+
+  return updated;
 };
 

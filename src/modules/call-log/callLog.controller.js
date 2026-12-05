@@ -20,7 +20,7 @@ export const sync = catchAsync(async (req, res) => {
     logs = [req.body];
   }
 
-  const result = await callLogService.syncCallLogs(staffId, logs);
+  const result = await callLogService.syncCallLogs(staffId, logs, req.body?.deviceHealth || null);
   res.status(httpStatus.OK).json(new ApiResponse(httpStatus.OK, result, 'Call logs synced successfully'));
 });
 
@@ -72,5 +72,16 @@ export const resolveMissed = catchAsync(async (req, res) => {
   const staffId = req.user.id || req.user._id;
   const result = await callLogService.resolveMissedCall(id, staffId);
   res.status(httpStatus.OK).json(new ApiResponse(httpStatus.OK, result, 'Missed call marked as resolved'));
+});
+
+export const updateNotes = catchAsync(async (req, res) => {
+  const { id } = req.params;
+  const staffId = req.user.id || req.user._id;
+  const { notes } = req.body;
+  const result = await callLogService.updateCallLogNotes(id, staffId, notes);
+  if (!result) {
+    throw new ApiError(httpStatus.NOT_FOUND, 'Call log not found');
+  }
+  res.status(httpStatus.OK).json(new ApiResponse(httpStatus.OK, result, 'Call notes saved'));
 });
 

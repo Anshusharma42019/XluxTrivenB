@@ -77,6 +77,13 @@ const userSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    callSyncHealth: {
+      lastSyncAt: { type: Date, default: null },
+      appVersion: { type: String, default: null },
+      permissionsGranted: { type: Boolean, default: null },
+      pendingQueueCount: { type: Number, default: 0 },
+      officeSimSlot: { type: String, default: 'all' },
+    },
   },
   {
     timestamps: true,

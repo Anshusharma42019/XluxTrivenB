@@ -39,8 +39,15 @@ router.get(
 // 5. Mark Missed Call as Resolved
 router.patch(
   '/missed/:id/resolve',
-  auth('admin', 'manager', 'sales', 'support'),
+  auth('admin', 'manager', 'sales', 'support', 'logistics', 'doctor', 'staff'),
   callLogController.resolveMissed
+);
+
+// 6. Save Post-Call Notes / Disposition
+router.patch(
+  '/:id/notes',
+  auth('admin', 'manager', 'sales', 'support', 'logistics', 'doctor', 'staff'),
+  callLogController.updateNotes
 );
 
 // 6. Lead Specific Call History

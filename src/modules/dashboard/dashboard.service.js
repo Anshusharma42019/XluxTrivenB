@@ -23,7 +23,9 @@ export const getStaffStats = async (userId, targetDate, from, to, userDepartment
   
   const monthStart = new Date(Date.UTC(target.getFullYear(), target.getMonth(), 1) - IST_OFFSET);
   const uid = new mongoose.Types.ObjectId(userId);
-  const dateStr = target.toISOString().slice(0, 10);
+  const dateStr = targetDate
+    ? target.toISOString().slice(0, 10)
+    : new Date(target.getTime() + IST_OFFSET).toISOString().slice(0, 10);
 
   const deptFilter = (userDepartments && userDepartments.length > 0) ? { department: { $in: userDepartments } } : {};
   const verifFilter = { $or: [{ assignedTo: uid }, { verifiedBy: uid }], ...deptFilter };
@@ -532,7 +534,9 @@ export const getAllStaffStats = async (targetDate, fromDate, toDate, preset, req
 
   const monthStart = new Date(Date.UTC(target.getFullYear(), target.getMonth(), 1) - IST_OFFSET);
   const monthEnd = new Date(Date.UTC(target.getFullYear(), target.getMonth() + 1, 0, 23, 59, 59, 999) - IST_OFFSET);
-  const dateStr = target.toISOString().slice(0, 10);
+  const dateStr = targetDate
+    ? target.toISOString().slice(0, 10)
+    : new Date(target.getTime() + IST_OFFSET).toISOString().slice(0, 10);
 
   const User = (await import('../user/user.model.js')).default;
   const Appointment = (await import('../appointment/appointment.model.js')).default;
