@@ -7,7 +7,7 @@ const notificationSchema = new mongoose.Schema(
     message: { type: String, required: true },
     type: {
       type: String,
-      enum: ['lead_assigned', 'task_due', 'task_overdue', 'lead_status_changed', 'reminder', 'general', 'task'],
+      enum: ['lead_assigned', 'task_due', 'task_overdue', 'lead_status_changed', 'reminder', 'general', 'task', 'cnp_call'],
       default: 'general',
     },
     relatedLead: { type: mongoose.Schema.Types.ObjectId, ref: 'Lead' },

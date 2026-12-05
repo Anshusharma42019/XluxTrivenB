@@ -5,6 +5,8 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import User from '../src/modules/user/user.model.js';
 import Lead from '../src/modules/lead/lead.model.js';
 import CallLog from '../src/modules/call-log/callLog.model.js';
+import Notification from '../src/modules/notification/notification.model.js';
+import { markAllAsRead, deleteAllNotifications } from '../src/modules/notification/notification.service.js';
 import {
   syncCallLogs,
   getCallingStats,
@@ -33,6 +35,7 @@ beforeEach(async () => {
     User.deleteMany({}),
     Lead.deleteMany({}),
     CallLog.deleteMany({}),
+    Notification.deleteMany({}),
   ]);
 });
 
@@ -183,5 +186,44 @@ describe('CallLog Service — End-to-End QA Suite', () => {
 
     const updatedLead = await Lead.findById(lead._id).lean();
     assert.equal(updatedLead.notes.some((n) => n.text.includes('Interested — Call back at 5 PM')), true);
+  });
+
+  test('6. Recent CNP call creates sticky CRM Notification for staffId that stays until callback', async () => {
+    const staff = await User.create({
+      name: 'Karan Sales',
+      email: 'karan@triven.com',
+      phone: '9999900006',
+      password: 'password123',
+      role: 'sales',
+      departments: ['migraine'],
+    });
+    const lead = await Lead.create({
+      name: 'Meena Devi',
+      phone: '7666655555',
+      department: 'migraine',
+      assignedTo: staff._id,
+    });
+
+    await syncCallLogs(staff._id, [
+      { phone: '7666655555', callType: 'outgoing', duration: 0, timestamp: new Date(Date.now() - 60000).toISOString() },
+      { phone: '7666655555', callType: 'outgoing', duration: 0, timestamp: new Date(Date.now() - 30000).toISOString() },
+    ]);
+
+    // Sticky: markAllAsRead & deleteAllNotifications must NOT clear pending cnp_call reminder
+    await markAllAsRead(staff._id);
+    await deleteAllNotifications(staff._id);
+
+    const notifsBefore = await Notification.find({ user: staff._id, type: 'cnp_call', isRead: false }).lean();
+    assert.equal(notifsBefore.length, 1);
+    assert.equal(notifsBefore[0].message.includes('Meena Devi'), true);
+    assert.equal(String(notifsBefore[0].relatedLead), String(lead._id));
+
+    // Once staff calls back, cnp_call reminder is auto-cleared
+    await syncCallLogs(staff._id, [
+      { phone: '7666655555', callType: 'outgoing', duration: 40, timestamp: new Date().toISOString() },
+    ]);
+
+    const notifsAfter = await Notification.find({ user: staff._id, type: 'cnp_call', isRead: false }).lean();
+    assert.equal(notifsAfter.length, 0);
   });
 });

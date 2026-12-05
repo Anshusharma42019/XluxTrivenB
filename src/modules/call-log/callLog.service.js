@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import CallLog from './callLog.model.js';
 import User from '../user/user.model.js';
 import Lead from '../lead/lead.model.js';
+import Notification from '../notification/notification.model.js';
 import Cnp from '../cnp/cnp.model.js';
 import CallAgain from '../callagain/callagain.model.js';
 import Verification from '../verification/verification.model.js';
@@ -169,6 +170,7 @@ export const syncCallLogs = async (staffId, logs = [], deviceHealth = null) => {
   let syncedCount = 0;
   let skippedCount = 0;
   let duplicateAlerts = 0;
+  const notifiedCnpPhones = new Set();
 
   for (const item of sortedLogs) {
     const rawNumber = String(item.phone || item.phoneNumber || '').trim();
@@ -288,7 +290,61 @@ export const syncCallLogs = async (staffId, logs = [], deviceHealth = null) => {
       console.warn(`[CallLog] Auto-resolve error for ${cleanNumber}:`, resolveErr.message);
     }
 
-    // 7. Automated Lead Side-Effects (Zero Data Loss)
+    // 6b. Auto-clear CNP reminder notifications ONLY when staff connects on a callback (duration > 0),
+    // and create a sticky CNP notification when a recent CNP (0s outgoing) has no newer connected call yet.
+    try {
+      if ((callType === 'outgoing' || callType === 'incoming') && duration > 0) {
+        await Notification.updateMany(
+          {
+            user: staffId,
+            type: 'cnp_call',
+            isRead: false,
+            message: { $regex: cleanNumber },
+          },
+          { $set: { isRead: true } }
+        );
+      }
+
+      const isRecentCnp =
+        callType === 'outgoing' &&
+        duration === 0 &&
+        Date.now() - timestamp.getTime() <= 2 * 60 * 60 * 1000 &&
+        !notifiedCnpPhones.has(cleanNumber);
+
+      if (isRecentCnp) {
+        // Skip if a newer connected call already exists for this phone
+        const newerCallbackExists = await CallLog.exists({
+          phoneNumber: cleanNumber,
+          timestamp: { $gt: timestamp },
+          duration: { $gt: 0 },
+          callType: { $in: ['outgoing', 'incoming'] },
+        });
+
+        if (!newerCallbackExists) {
+          notifiedCnpPhones.add(cleanNumber);
+          const existingUnread = await Notification.findOne({
+            user: staffId,
+            type: 'cnp_call',
+            isRead: false,
+            message: { $regex: cleanNumber },
+          })
+            .select('_id')
+            .lean();
+
+          if (!existingUnread) {
+            await Notification.create({
+              user: staffId,
+              title: 'CNP Call Logged — Callback Pending',
+              message: `${leadName || cleanNumber} (${cleanNumber}) did not pick up — call back to clear this reminder.`,
+              type: 'cnp_call',
+              ...(leadModel === 'Lead' && leadId ? { relatedLead: leadId } : {}),
+            });
+          }
+        }
+      }
+    } catch (notifErr) {
+      console.warn(`[CallLog] CNP notification error for ${cleanNumber}:`, notifErr.message);
+    }
     try {
       if (leadId && leadModel === 'Lead') {
         const leadDoc = await Lead.findById(leadId);

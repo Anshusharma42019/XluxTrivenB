@@ -23,21 +23,29 @@ export const getUserNotifications = async (userId, page = 1, limit = 20, isWa = 
 };
 
 export const markAsRead = async (notificationId, userId) => {
+  // cnp_call reminders stay unread until an actual callback is synced
   return Notification.findOneAndUpdate(
-    { _id: notificationId, user: userId },
+    { _id: notificationId, user: userId, type: { $ne: 'cnp_call' } },
     { isRead: true },
     { returnDocument: 'after' }
   );
 };
 
 export const markAllAsRead = async (userId) => {
-  return Notification.updateMany({ user: userId, isRead: false }, { isRead: true });
+  return Notification.updateMany(
+    { user: userId, isRead: false, type: { $ne: 'cnp_call' } },
+    { isRead: true }
+  );
 };
 
 export const deleteNotification = async (notificationId, userId) => {
-  return Notification.findOneAndDelete({ _id: notificationId, user: userId });
+  return Notification.findOneAndDelete({
+    _id: notificationId,
+    user: userId,
+    type: { $ne: 'cnp_call' },
+  });
 };
 
 export const deleteAllNotifications = async (userId) => {
-  return Notification.deleteMany({ user: userId });
+  return Notification.deleteMany({ user: userId, type: { $ne: 'cnp_call' } });
 };
