@@ -77,6 +77,12 @@ const userSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    followupPercentage: {
+      type: Number,
+      default: null,
+      min: 0,
+      max: 100,
+    },
     callSyncHealth: {
       lastSyncAt: { type: Date, default: null },
       appVersion: { type: String, default: null },

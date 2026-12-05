@@ -194,12 +194,96 @@ export const getNextSupportUser = async (department = null, orderDate = null) =>
   return selectedUser._id;
 };
 
-export const distributeUnassignedFollowupsEqually = async () => {
+const allocateOrdersByPercentage = (ordersToAssign, staffPool, pctMap) => {
+  if (!ordersToAssign.length || !staffPool.length) return [];
+
+  // Filter staff with > 0% if any positive percentages are configured; otherwise equal split
+  const hasAnyConfigured = staffPool.some(u => pctMap[String(u._id)] !== null && pctMap[String(u._id)] !== undefined);
+  let activePool = staffPool;
+  let weights;
+
+  if (hasAnyConfigured) {
+    const positiveStaff = staffPool.filter(u => Number(pctMap[String(u._id)] || 0) > 0);
+    if (positiveStaff.length > 0) {
+      activePool = positiveStaff;
+      weights = activePool.map(u => Number(pctMap[String(u._id)] || 0));
+    } else {
+      // All configured are 0% -> fallback to equal across staffPool
+      weights = activePool.map(() => 1);
+    }
+  } else {
+    weights = activePool.map(() => 1);
+  }
+
+  const totalWeight = weights.reduce((s, w) => s + w, 0);
+  const totalOrders = ordersToAssign.length;
+
+  // Largest Remainder Method (Hamilton apportionment) for exact integer counts summing to totalOrders
+  const exactShares = weights.map(w => (w / totalWeight) * totalOrders);
+  const counts = exactShares.map(s => Math.floor(s));
+  let remainder = totalOrders - counts.reduce((s, c) => s + c, 0);
+
+  const remainders = exactShares
+    .map((s, idx) => ({ idx, rem: s - counts[idx] }))
+    .sort((a, b) => b.rem - a.rem);
+
+  for (let i = 0; i < remainder; i++) {
+    counts[remainders[i].idx] += 1;
+  }
+
+  // Interleave assignments in proportion so even small batches are well-balanced
+  const assignments = [];
+  const remainingCounts = [...counts];
+  let safety = 0;
+  while (assignments.length < totalOrders && safety < totalOrders * activePool.length + 10) {
+    safety++;
+    for (let i = 0; i < activePool.length && assignments.length < totalOrders; i++) {
+      if (remainingCounts[i] > 0) {
+        assignments.push(activePool[i]);
+        remainingCounts[i] -= 1;
+      }
+    }
+  }
+  return assignments;
+};
+
+export const distributeUnassignedFollowupsEqually = async (options = {}) => {
+  const { allocations, reassignAll = false, department: filterDept = null } = options || {};
+
+  // Persist custom percentages on User if provided
+  if (Array.isArray(allocations) && allocations.length > 0) {
+    const userPctOps = allocations
+      .filter(a => a && a.staffId && a.percentage !== undefined && a.percentage !== null && a.percentage !== '')
+      .map(a => ({
+        updateOne: {
+          filter: { _id: a.staffId, role: 'support' },
+          update: { $set: { followupPercentage: Math.max(0, Math.min(100, Number(a.percentage) || 0)) } }
+        }
+      }));
+    if (userPctOps.length > 0) {
+      await User.bulkWrite(userPctOps);
+    }
+  }
+
   const supportUsers = await User.find({ role: 'support', isDeleted: { $ne: true } })
-    .select('_id name departments departmentAccessGrantedAt joiningDate createdAt lastFollowupAssignedAt')
+    .select('_id name departments departmentAccessGrantedAt joiningDate createdAt lastFollowupAssignedAt followupPercentage')
     .sort({ createdAt: 1 })
     .lean();
-  if (!supportUsers.length) return { distributed: 0 };
+  if (!supportUsers.length) return { distributed: 0, breakdown: [] };
+
+  const pctMap = {};
+  for (const u of supportUsers) {
+    pctMap[String(u._id)] = u.followupPercentage ?? null;
+  }
+  if (Array.isArray(allocations)) {
+    for (const a of allocations) {
+      if (a && a.staffId) {
+        pctMap[String(a.staffId)] = a.percentage === '' || a.percentage === null || a.percentage === undefined
+          ? null
+          : Math.max(0, Math.min(100, Number(a.percentage) || 0));
+      }
+    }
+  }
 
   const activeCheckedInUserIds = await getTodayActiveSupportUserIds(supportUsers.map(u => u._id));
   const checkedInUsers = supportUsers.filter(u => activeCheckedInUserIds.has(String(u._id)));
@@ -215,23 +299,33 @@ export const distributeUnassignedFollowupsEqually = async () => {
     platform: 'shipmaxx',
     status: { $in: ['DELIVERED', 'delivered', 'DEL', 'del'] },
     followup_done: { $ne: true },
+    not_interested: { $ne: true },
     sent_to_verification: { $ne: true },
+    is_manual_bill: { $ne: true },
+    order_id: { $not: /^MNL-/i },
+    awb_code: { $not: /^MNL-/i },
   }).select('_id support_staff order_items problem notes department delivered_at status_updated_at createdAt').lean();
 
-  if (!deliveredOrders.length) return { distributed: 0 };
+  if (!deliveredOrders.length) return { distributed: 0, totalPending: 0, breakdown: [] };
 
   const userMap = {};
   for (const u of supportUsers) {
     userMap[String(u._id)] = u;
   }
 
-  let pilesIdx = 0;
-  let migraineIdx = 0;
-  const orderStaffMap = {};
-  const orderIdsToReassign = [];
+  // Group orders needing assignment by department
+  const ordersByDept = { migraine: [], piles: [] };
 
   for (const o of deliveredOrders) {
     const dept = detectOrderDepartment(o);
+    if (filterDept && filterDept !== 'all' && dept !== filterDept) continue;
+
+    if (reassignAll) {
+      if (dept === 'piles') ordersByDept.piles.push(o);
+      else ordersByDept.migraine.push(o);
+      continue;
+    }
+
     const orderDate = o.delivered_at || o.status_updated_at || o.createdAt;
     const assignedId = o.support_staff ? String(o.support_staff) : null;
     const currentStaff = assignedId ? userMap[assignedId] : null;
@@ -244,27 +338,49 @@ export const distributeUnassignedFollowupsEqually = async () => {
     const eligiblePresentStaff = dept === 'piles' ? pilesStaffCheckedIn : migraineStaffCheckedIn;
     const isAttendanceValid = eligiblePresentStaff.length === 0 || (assignedId && activeCheckedInUserIds.has(assignedId));
 
+    // Also ensure if custom percentages are configured, 0% staff don't hold unassigned/reassigned orders when reassignAll is false
     const isCurrentAssignmentValid = isDeptValid && isDateValid && isAttendanceValid;
 
     if (!isCurrentAssignmentValid) {
-      // Find staff matching department and eligible for this order date
-      const poolCheckedIn = dept === 'piles' ? pilesStaffCheckedIn : migraineStaffCheckedIn;
-      const poolAll = dept === 'piles' ? pilesStaffAll : migraineStaffAll;
-      
-      const dateFilteredCheckedIn = poolCheckedIn.filter(u => isStaffEligibleForOrderDate(u, orderDate));
-      const dateFilteredAll = poolAll.filter(u => isStaffEligibleForOrderDate(u, orderDate));
-
-      const eligibleStaff = dateFilteredCheckedIn.length > 0 ? dateFilteredCheckedIn : (dateFilteredAll.length > 0 ? dateFilteredAll : (poolCheckedIn.length > 0 ? poolCheckedIn : poolAll));
-
-      if (eligibleStaff.length > 0) {
-        const selected = dept === 'piles'
-          ? eligibleStaff[(pilesIdx++) % eligibleStaff.length]
-          : eligibleStaff[(migraineIdx++) % eligibleStaff.length];
-
-        orderStaffMap[String(o._id)] = selected._id;
-        orderIdsToReassign.push(String(o._id));
-      }
+      if (dept === 'piles') ordersByDept.piles.push(o);
+      else ordersByDept.migraine.push(o);
     }
+  }
+
+  const orderStaffMap = {};
+  const orderIdsToReassign = [];
+  const staffAssignCounts = {};
+
+  for (const dept of ['migraine', 'piles']) {
+    const deptOrders = ordersByDept[dept];
+    if (!deptOrders.length) continue;
+
+    const poolCheckedIn = dept === 'piles' ? pilesStaffCheckedIn : migraineStaffCheckedIn;
+    const poolAll = dept === 'piles' ? pilesStaffAll : migraineStaffAll;
+
+    let eligibleStaff;
+    if (Array.isArray(allocations) && allocations.length > 0) {
+      // Admin explicitly configured percentages: include all dept staff with > 0% (even if offline)
+      const explicitPositive = poolAll.filter(u => Number(pctMap[String(u._id)] || 0) > 0);
+      eligibleStaff = explicitPositive.length > 0 ? explicitPositive : (poolCheckedIn.length > 0 ? poolCheckedIn : poolAll);
+    } else {
+      // Background auto-assign: prefer checked-in staff who have >0% (or no pct set)
+      const hasPositiveCheckedIn = poolCheckedIn.some(u => pctMap[String(u._id)] === null || Number(pctMap[String(u._id)] || 0) > 0);
+      eligibleStaff = (poolCheckedIn.length > 0 && hasPositiveCheckedIn) ? poolCheckedIn : poolAll;
+    }
+
+    if (!eligibleStaff.length) continue;
+
+    const chosenStaffList = allocateOrdersByPercentage(deptOrders, eligibleStaff, pctMap);
+    deptOrders.forEach((o, idx) => {
+      const selected = chosenStaffList[idx % chosenStaffList.length];
+      if (!selected) return;
+      const oid = String(o._id);
+      const sid = String(selected._id);
+      orderStaffMap[oid] = selected._id;
+      orderIdsToReassign.push(oid);
+      staffAssignCounts[sid] = (staffAssignCounts[sid] || 0) + 1;
+    });
   }
 
   if (orderIdsToReassign.length > 0) {
@@ -285,7 +401,19 @@ export const distributeUnassignedFollowupsEqually = async () => {
     await Followup.bulkWrite(fuBulkOps);
   }
 
-  return { distributed: orderIdsToReassign.length, supportStaffCount: supportUsers.length, activeCheckedInCount: checkedInUsers.length };
+  const breakdown = Object.entries(staffAssignCounts).map(([sid, count]) => ({
+    staffId: sid,
+    name: userMap[sid]?.name || 'Staff',
+    count,
+  }));
+
+  return {
+    distributed: orderIdsToReassign.length,
+    totalPending: deliveredOrders.length,
+    breakdown,
+    supportStaffCount: supportUsers.length,
+    activeCheckedInCount: checkedInUsers.length,
+  };
 };
 
 export const autoAdvanceMissedFollowups = async () => {
@@ -2856,6 +2984,7 @@ export const getOrdersWithFollowUps = catchAsync(async (req, res) => {
         platform: 'shipmaxx',
         status: { $in: ['DELIVERED', 'delivered', 'DEL', 'del'] },
         followup_done: { $ne: true },
+        not_interested: { $ne: true },
         sent_to_verification: { $ne: true },
         is_manual_bill: { $ne: true },
         order_id: { $not: /^MNL-/i },
@@ -3052,9 +3181,17 @@ export const autoAdvanceFollowupsEndpoint = catchAsync(async (req, res) => {
 });
 
 export const autoAssignFollowups = catchAsync(async (req, res) => {
-  const result = await distributeUnassignedFollowupsEqually();
+  const { allocations, reassignAll, department } = req.body || {};
+  const result = await distributeUnassignedFollowupsEqually({ allocations, reassignAll, department });
   invalidateFollowupCache();
-  res.json(new ApiResponse(200, result, 'Follow-ups distributed equally among active support staff'));
+  try {
+    const { cache } = await import('../../utils/cache.js');
+    cache.delPattern('route:/api/v1/shipmaxx');
+  } catch {}
+  const summaryText = result.breakdown?.length
+    ? result.breakdown.map(b => `${b.name}: ${b.count}`).join(', ')
+    : 'No pending follow-ups needed redistribution';
+  res.json(new ApiResponse(200, result, `Distributed ${result.distributed} follow-up(s) (${summaryText})`));
 });
 
 export const assignSupportToOrder = catchAsync(async (req, res) => {
@@ -3078,7 +3215,7 @@ export const assignSupportToOrder = catchAsync(async (req, res) => {
 
 export const getSupportStaffList = catchAsync(async (req, res) => {
   const supportUsers = await User.find({ role: 'support', isDeleted: { $ne: true } })
-    .select('_id name email phone departments lastFollowupAssignedAt')
+    .select('_id name email phone departments lastFollowupAssignedAt followupPercentage')
     .sort({ name: 1 })
     .lean();
 
@@ -3138,8 +3275,11 @@ export const completeFollowUp = catchAsync(async (req, res) => {
 });
 
 export const getCompletedFollowUps = catchAsync(async (req, res) => {
-  const { search, page = 1, per_page = 20 } = req.query;
-  const match = { platform: 'shipmaxx', status: /^(delivered|del)$/i, followup_done: true };
+  const { search, page = 1, per_page = 20, not_interested } = req.query;
+  const isNotInterestedTab = not_interested === 'true' || not_interested === true;
+  const match = isNotInterestedTab
+    ? { platform: 'shipmaxx', status: /^(delivered|del)$/i, not_interested: true }
+    : { platform: 'shipmaxx', status: /^(delivered|del)$/i, followup_done: true, not_interested: { $ne: true } };
   if (req.user?.role === 'support') {
     match.support_staff = req.user._id;
   }
@@ -3603,6 +3743,86 @@ export const sendToVerification = catchAsync(async (req, res) => {
 
   invalidateFollowupCache();
   res.json(new ApiResponse(200, task, 'Order sent to verification successfully'));
+});
+
+export const toggleNotInterested = catchAsync(async (req, res) => {
+  const { id } = req.params;
+  const { not_interested = true, reason = '' } = req.body || {};
+  const isNotInterested = Boolean(not_interested);
+
+  const order = await Order.findById(id);
+  if (!order) return res.status(404).json(new ApiResponse(404, null, 'Order not found'));
+
+  if (isNotInterested) {
+    const cleanReason = String(reason || '').trim() || 'Customer does not need medicine anymore';
+    await Order.findByIdAndUpdate(id, {
+      $set: {
+        not_interested: true,
+        not_interested_at: new Date(),
+        not_interested_reason: cleanReason,
+        not_interested_by: req.user?._id || null,
+        followup_done: true,
+      },
+      $push: {
+        comments: {
+          text: `[No Medicine Needed] ${cleanReason}`,
+          type: 'followup',
+          createdBy: req.user?._id,
+          createdAt: new Date(),
+        },
+      },
+    });
+
+    await Followup.updateMany(
+      { order_id: String(id), completed: { $ne: true } },
+      {
+        $set: {
+          completed: true,
+          completed_at: new Date(),
+          status: 'not_interested',
+          notes: cleanReason,
+        },
+      }
+    );
+  } else {
+    await Order.findByIdAndUpdate(id, {
+      $set: {
+        not_interested: false,
+        not_interested_at: null,
+        not_interested_reason: '',
+        not_interested_by: null,
+        followup_done: false,
+      },
+      $push: {
+        comments: {
+          text: '[Follow-up Restored] Customer moved back to pending follow-ups',
+          type: 'followup',
+          createdBy: req.user?._id,
+          createdAt: new Date(),
+        },
+      },
+    });
+
+    await Followup.updateMany(
+      { order_id: String(id), status: 'not_interested' },
+      {
+        $set: {
+          completed: false,
+          completed_at: null,
+          status: 'scheduled',
+        },
+      }
+    );
+  }
+
+  invalidateFollowupCache();
+  try {
+    const { cache } = await import('../../utils/cache.js');
+    cache.delPattern('route:/api/v1/shipmaxx');
+  } catch {}
+
+  const updated = await Order.findById(id).select('-raw_response').lean();
+  res.json(new ApiResponse(200, updated, isNotInterested ? 'Marked as No Medicine Needed' : 'Restored to pending follow-ups'));
 });
 
 // ── Manual Followup ───────────────────────────────────────────────────────────

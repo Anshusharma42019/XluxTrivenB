@@ -72,6 +72,10 @@ const shipmaxxOrderSchema = new mongoose.Schema({
   }],
   followup_done: { type: Boolean, default: false },
   sent_to_verification: { type: Boolean, default: false },
+  not_interested: { type: Boolean, default: false },
+  not_interested_at: { type: Date, default: null },
+  not_interested_reason: { type: String, default: '' },
+  not_interested_by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   source_order_id: { type: mongoose.Schema.Types.ObjectId, ref: 'ShipmaxxOrder', default: null },
   reorder_commission_generated: { type: Boolean, default: false },
   

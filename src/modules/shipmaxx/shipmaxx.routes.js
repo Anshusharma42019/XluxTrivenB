@@ -430,6 +430,7 @@ router.patch('/orders/:id/contact', auth(), c.updateOrderContact);
 router.patch('/orders/:id/delivered-date', auth(), c.updateDeliveredDate);
 router.get('/orders/:id/activity', auth(), c.getOrderActivity);
 router.post('/orders/:id/send-to-verification', auth(), c.sendToVerification);
+router.patch('/orders/:id/not-interested', auth(), c.toggleNotInterested);
 router.patch('/orders/:id/read-reply', auth(), c.readReply);
 
 // ── Shipping ──────────────────────────────────────────────────────────────────
