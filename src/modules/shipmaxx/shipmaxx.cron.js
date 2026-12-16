@@ -2,7 +2,7 @@ import cron from 'node-cron';
 import mongoose from 'mongoose';
 import { ShipmaxxOrder as Order } from './models/shipmaxxOrder.model.js';
 import smx from './shipmaxx.service.js';
-import { normalizeShipmaxxStatus, parseShipMaxxDate, extractStatusUpdatedAt, setAutoFollowUps, onOrderDelivered } from './shipmaxx.controller.js';
+import { normalizeShipmaxxStatus, parseShipMaxxDate, extractStatusUpdatedAt, extractDeliveredAt, setAutoFollowUps, onOrderDelivered } from './shipmaxx.controller.js';
 import { generateReorderCommissions } from '../shiprocket/shiprocket.controller.js';
 import { Lead } from '../lead/lead.model.js';
 import { sendWhatsAppMessage } from '../interakt/interakt.service.js';
@@ -84,8 +84,11 @@ export const runCronSync = async () => {
           let statusUpdatedAt = s.date_added ? new Date(s.date_added) : new Date();
           let finalStatus = newStatus;
           
+          const protectedStatuses = ['DELIVERED', 'RTO_DELIVERED'];
           if (existing) {
-            if (newStatus !== existing.status && newStatus !== 'UNKNOWN') {
+            if (protectedStatuses.includes(existing.status)) {
+              statusUpdatedAt = existing.status_updated_at || statusUpdatedAt;
+            } else if (newStatus !== existing.status && newStatus !== 'UNKNOWN') {
               statusUpdatedAt = new Date();
             } else {
               statusUpdatedAt = existing.status_updated_at || statusUpdatedAt;
@@ -99,14 +102,12 @@ export const runCronSync = async () => {
             order_id: String(s.order_id || s.awb),
             awb_code: String(s.awb || ''),
             platform: 'shipmaxx',
-      is_manual_bill: { $ne: true },
             status_updated_at: statusUpdatedAt,
           };
 
           const isGenericUndelivered = (st) => /^(undelivered|undelivered_attempt_failure|undelivered_failure)$/i.test(st);
           const isSpecificUndelivered = (st) => /^undelivered_\d(st|nd|rd)_attempt$/i.test(st);
           let shouldUpdateStatus = true;
-          const protectedStatuses = ['DELIVERED', 'RTO_DELIVERED'];
           if (existing) {
             if (protectedStatuses.includes(existing.status)) {
               shouldUpdateStatus = false;
@@ -175,7 +176,6 @@ export const runCronSync = async () => {
           
           const ud = {
             platform: 'shipmaxx',
-      is_manual_bill: { $ne: true },
             order_id: String(o.order_id)
           };
           if (o.customer_name && (!existing || !existing.billing_customer_name)) ud.billing_customer_name = o.customer_name;
@@ -262,8 +262,26 @@ export const runCronSync = async () => {
           if (rawStatus) {
             let status = normalizeShipmaxxStatus(rawStatus);
             const ndrKw = ['EXCEPTION', 'REFUSED', 'NOT AVAILABLE', 'INCOMPLETE', 'ACTION TAKEN', 'ATTEMPT FAILURE', 'ADDRESS'];
+            let computedAttempt = Math.max(
+              Number(o.delivery_attempt || 0),
+              Number(tracking.attempt_number || tracking.attemptNumber || tracking.attempts || 0)
+            );
+            if (Array.isArray(tracking.history)) {
+              const attemptDays = new Set();
+              for (const h of tracking.history) {
+                const hs = normalizeShipmaxxStatus(h.system_status_code || h.system_status_name || h.status);
+                if (hs === 'UNDELIVERED' || hs === 'DELIVERY_EXCEPTION' || ndrKw.some(k => hs.includes(k))) {
+                  const ts = String(h.timestamp || h.date || h.time || '').trim();
+                  const dayKey = ts ? ts.split(/\s+/)[0] : `idx_${attemptDays.size}`;
+                  attemptDays.add(dayKey);
+                }
+              }
+              if (attemptDays.size > computedAttempt) computedAttempt = attemptDays.size;
+            }
             if (status === 'UNDELIVERED' || status === 'UNDELIVERED_ATTEMPT_FAILURE' || status === 'UNDELIVERED_FAILURE' || (ndrKw.some(k => status.includes(k)) && !status.includes('DELIVERED'))) {
-              const a = o.delivery_attempt || 1; status = a === 1 ? 'UNDELIVERED_1ST_ATTEMPT' : a === 2 ? 'UNDELIVERED_2ND_ATTEMPT' : a === 3 ? 'UNDELIVERED_3RD_ATTEMPT' : 'UNDELIVERED';
+              const a = computedAttempt || 1;
+              status = a === 1 ? 'UNDELIVERED_1ST_ATTEMPT' : a === 2 ? 'UNDELIVERED_2ND_ATTEMPT' : a === 3 ? 'UNDELIVERED_3RD_ATTEMPT' : 'UNDELIVERED';
+              computedAttempt = a;
             }
 
             const statusChanged = status !== o.status;
@@ -279,19 +297,10 @@ export const runCronSync = async () => {
             }
 
             const update = { status, status_updated_at: actualUpdatedAt };
+            if (computedAttempt > 0) update.delivery_attempt = computedAttempt;
             
             if (status === 'DELIVERED') {
-              let actualDeliveredAt = null;
-              if (tracking.history && Array.isArray(tracking.history)) {
-                const delEvent = tracking.history.find(h =>
-                  h.system_status_code === 'DEL' ||
-                  (h.system_status_name || '').toLowerCase() === 'delivered' ||
-                  (h.status || '').toLowerCase() === 'delivered'
-                );
-                if (delEvent && delEvent.timestamp) {
-                  actualDeliveredAt = parseShipMaxxDate(delEvent.timestamp);
-                }
-              }
+              const actualDeliveredAt = extractDeliveredAt(tracking);
               if (actualDeliveredAt) {
                 update.delivered_at = actualDeliveredAt;
                 update.status_updated_at = actualDeliveredAt;

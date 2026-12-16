@@ -631,6 +631,48 @@ export const parseShipMaxxDate = (dateStr) => {
   return new Date(dateStr);
 };
 
+export const extractDeliveredAt = (tracking) => {
+  if (!tracking) return null;
+  const direct = tracking.delivered_at || tracking.delivered_date || tracking.delivery_date || tracking.pod_date;
+  if (direct) {
+    const p = parseShipMaxxDate(direct);
+    if (!isNaN(p.getTime())) return p;
+  }
+  const history = tracking.history || tracking.tracking_history || tracking.scans || [];
+  if (Array.isArray(history) && history.length > 0) {
+    const isDelEvent = (h) => {
+      const code = String(h.system_status_code || '').trim().toUpperCase();
+      if (code === 'DEL') return true;
+      const texts = [h.system_status_name, h.status, h.shipment_status, h.delivery_status, h.activity, h.description]
+        .filter(Boolean)
+        .map(v => String(v).trim().toLowerCase());
+      return texts.some(t => (t === 'delivered' || (t.includes('delivered') && !t.includes('undelivered') && !t.includes('rto'))));
+    };
+    const de = history.find(isDelEvent);
+    const rawDate = de?.date || de?.timestamp || de?.time || de?.event_date || de?.datetime || de?.updated_at || de?.created_at;
+    if (rawDate) {
+      const p = parseShipMaxxDate(rawDate);
+      if (!isNaN(p.getTime())) return p;
+    }
+    // Fallback to newest history timestamp if tracking is DELIVERED
+    const sorted = [...history].sort((a, b) => {
+      const d1 = parseShipMaxxDate(a.date || a.timestamp || a.time || a.event_date || a.updated_at).getTime();
+      const d2 = parseShipMaxxDate(b.date || b.timestamp || b.time || b.event_date || b.updated_at).getTime();
+      return isNaN(d1) || isNaN(d2) ? 0 : d2 - d1;
+    });
+    const latestRaw = sorted[0]?.date || sorted[0]?.timestamp || sorted[0]?.time || sorted[0]?.event_date || sorted[0]?.updated_at;
+    if (latestRaw) {
+      const p = parseShipMaxxDate(latestRaw);
+      if (!isNaN(p.getTime())) return p;
+    }
+  }
+  if (tracking.updated_at) {
+    const p = parseShipMaxxDate(tracking.updated_at);
+    if (!isNaN(p.getTime())) return p;
+  }
+  return null;
+};
+
 export const extractStatusUpdatedAt = (tracking, currentNormalizedStatus) => {
   let actualUpdatedAt = new Date();
   if (tracking && tracking.history && Array.isArray(tracking.history) && tracking.history.length > 0) {
@@ -1229,9 +1271,11 @@ export const getDeliveredStats = catchAsync(async (req, res) => {
 
   const PILES_REGEX = /piles|gastro|bawasir|bavasir|hemorrhoid|fissure|fistula|bhagander/i;
 
+  // Build department condition separately so delivered-only queries also respect department filter
+  let deptCondition = null;
   if (department && department !== 'all') {
     if (department === 'piles') {
-      baseConditions.push({
+      deptCondition = {
         $or: [
           { department: 'piles' },
           { 'order_items.name': PILES_REGEX },
@@ -1242,9 +1286,9 @@ export const getDeliveredStats = catchAsync(async (req, res) => {
           { problem: PILES_REGEX },
           { remarks: PILES_REGEX },
         ]
-      });
+      };
     } else if (department === 'migraine') {
-      baseConditions.push({
+      deptCondition = {
         $and: [
           { department: { $ne: 'piles' } },
           { 'order_items.name': { $not: PILES_REGEX } },
@@ -1255,8 +1299,9 @@ export const getDeliveredStats = catchAsync(async (req, res) => {
           { problem: { $not: PILES_REGEX } },
           { remarks: { $not: PILES_REGEX } },
         ]
-      });
+      };
     }
+    if (deptCondition) baseConditions.push(deptCondition);
   }
 
   if (from && to) {
@@ -1321,11 +1366,12 @@ export const getDeliveredStats = catchAsync(async (req, res) => {
     };
   }
 
-  // Courier delivered match: strictly exclude manual bills
+  // Courier delivered match: strictly exclude manual bills (and respect department filter)
   const courierOnlyDeliveredMatch = {
     $and: [
       deliveredOnlyMatch,
-      { is_manual_bill: { $ne: true }, order_id: { $not: /^MNL-/i }, awb_code: { $not: /^MNL-/i } }
+      { is_manual_bill: { $ne: true }, order_id: { $not: /^MNL-/i }, awb_code: { $not: /^MNL-/i } },
+      ...(deptCondition ? [deptCondition] : [])
     ]
   };
 
@@ -1449,7 +1495,7 @@ const STATUS_ALIASES = {
   RTO_INTRANSIT: ['RTO_INTRANSIT', 'RTO_IN_TRANSIT', 'RTO_INT', 'RTO-IT', 'RTO_IT', 'RRA'],
   RTO_IN_TRANSIT: ['RTO_INTRANSIT', 'RTO_IN_TRANSIT', 'RTO_INT', 'RTO-IT', 'RTO_IT', 'RRA'],
   NEW: ['NEW', 'NFI', 'SPB'],
-  UNDELIVERED: ['UNDELIVERED', 'UND', 'UNDELIVERED_ATTEMPT_FAILURE', 'UNDELIVERED_FAILURE', 'UNDELIVERED_1ST_ATTEMPT', 'UNDELIVERED_2ND_ATTEMPT', 'UNDELIVERED_3RD_ATTEMPT', 'UNDELIVERED-1ST_ATTEMPT', 'UNDELIVERED-2ND_ATTEMPT', 'UNDELIVERED-3RD_ATTEMPT', 'DELIVERY_EXCEPTION', 'DEX'],
+  UNDELIVERED: ['UNDELIVERED', 'UND', 'UNDELIVERED_ATTEMPT_FAILURE', 'UNDELIVERED_FAILURE'],
   CANCELLED: ['CANCELLED', 'CANCELED', 'SC'],
   DELIVERED: ['DELIVERED', 'DEL'],
   RTO_DELIVERED: ['RTO_DELIVERED', 'RTD'],
@@ -1496,9 +1542,11 @@ export const getStatusOrders = catchAsync(async (req, res) => {
 
   const PILES_REGEX = /piles|gastro|bawasir|bavasir|hemorrhoid|fissure|fistula|bhagander/i;
 
+  // Build department condition separately so delivered-only queries also respect department filter
+  let deptCondition = null;
   if (department && department !== 'all') {
     if (department === 'piles') {
-      baseConditions.push({
+      deptCondition = {
         $or: [
           { department: 'piles' },
           { 'order_items.name': PILES_REGEX },
@@ -1509,9 +1557,9 @@ export const getStatusOrders = catchAsync(async (req, res) => {
           { problem: PILES_REGEX },
           { remarks: PILES_REGEX },
         ]
-      });
+      };
     } else if (department === 'migraine') {
-      baseConditions.push({
+      deptCondition = {
         $and: [
           { department: { $ne: 'piles' } },
           { 'order_items.name': { $not: PILES_REGEX } },
@@ -1522,8 +1570,9 @@ export const getStatusOrders = catchAsync(async (req, res) => {
           { problem: { $not: PILES_REGEX } },
           { remarks: { $not: PILES_REGEX } },
         ]
-      });
+      };
     }
+    if (deptCondition) baseConditions.push(deptCondition);
   }
 
   // Build status variants: use alias map if available, otherwise fall back to short-code reverse lookup
@@ -1912,8 +1961,11 @@ export const runSyncInBackground = async (mode = 'quick') => {
             const existing = await Order.findOne(query).select('status status_updated_at payment_method courier_name order_items createdAt').lean();
             let statusUpdatedAt = s.date_added ? new Date(s.date_added) : new Date();
             let finalStatus = newStatus;
+            const protectedStatuses = ['DELIVERED', 'RTO_DELIVERED'];
             if (existing) {
-              if (newStatus !== existing.status && newStatus !== 'UNKNOWN') {
+              if (protectedStatuses.includes(existing.status)) {
+                statusUpdatedAt = existing.status_updated_at || statusUpdatedAt;
+              } else if (newStatus !== existing.status && newStatus !== 'UNKNOWN') {
                 statusUpdatedAt = new Date();
               } else {
                 statusUpdatedAt = existing.status_updated_at || statusUpdatedAt;
@@ -1926,7 +1978,6 @@ export const runSyncInBackground = async (mode = 'quick') => {
             const isGenericUndelivered = (st) => /^(undelivered|undelivered_attempt_failure|undelivered_failure)$/i.test(st);
             const isSpecificUndelivered = (st) => /^undelivered_\d(st|nd|rd)_attempt$/i.test(st);
             let shouldUpdateStatus = true;
-            const protectedStatuses = ['DELIVERED', 'RTO_DELIVERED'];
             if (existing) {
               if (protectedStatuses.includes(existing.status)) {
                 shouldUpdateStatus = false;
@@ -2051,9 +2102,17 @@ export const runSyncInBackground = async (mode = 'quick') => {
       } catch (err) { }
       console.log(`[Sync Full] Import done (${Math.round((Date.now() - syncStart) / 1000)}s)`);
     }
-    // ─── Track active orders (parallel batches of 10) ───────────────────────
+    // ─── Track active orders + recent delivered orders (to fix any inaccurate delivered_at) ──
     if (!isTimedOut()) {
-      const activeOrders = await Order.find({ platform: 'shipmaxx', awb_code: { $exists: true, $ne: '' }, status: { $not: /^(delivered|rto_delivered|cancelled|canceled)/i } }).lean();
+      const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+      const activeOrders = await Order.find({
+        platform: 'shipmaxx',
+        awb_code: { $exists: true, $ne: '' },
+        $or: [
+          { status: { $not: /^(delivered|rto_delivered|cancelled|canceled)/i } },
+          ...(isFullSync ? [{ status: /^delivered$/i, delivered_at: { $gte: sevenDaysAgo } }] : [])
+        ]
+      }).lean();
       console.log(`[Sync] Tracking ${activeOrders.length} active orders...`);
       const BATCH = 10;
       for (let i = 0; i < activeOrders.length; i += BATCH) {
@@ -2066,11 +2125,30 @@ export const runSyncInBackground = async (mode = 'quick') => {
             if (!rawStatus) return;
             let status = normalizeShipmaxxStatus(rawStatus);
             const ndrKw = ['EXCEPTION', 'REFUSED', 'NOT AVAILABLE', 'INCOMPLETE', 'ACTION TAKEN', 'ATTEMPT FAILURE', 'ADDRESS'];
+            let computedAttempt = Math.max(
+              Number(o.delivery_attempt || 0),
+              Number(tracking.attempt_number || tracking.attemptNumber || tracking.attempts || 0)
+            );
+            if (Array.isArray(tracking.history)) {
+              const attemptDays = new Set();
+              for (const h of tracking.history) {
+                const hs = normalizeShipmaxxStatus(h.system_status_code || h.system_status_name || h.status);
+                if (hs === 'UNDELIVERED' || hs === 'DELIVERY_EXCEPTION' || ndrKw.some(k => hs.includes(k))) {
+                  const ts = String(h.timestamp || h.date || h.time || '').trim();
+                  const dayKey = ts ? ts.split(/\s+/)[0] : `idx_${attemptDays.size}`;
+                  attemptDays.add(dayKey);
+                }
+              }
+              if (attemptDays.size > computedAttempt) computedAttempt = attemptDays.size;
+            }
             if (status === 'UNDELIVERED' || status === 'UNDELIVERED_ATTEMPT_FAILURE' || status === 'UNDELIVERED_FAILURE' || (ndrKw.some(k => status.includes(k)) && !status.includes('DELIVERED'))) {
-              const a = o.delivery_attempt || 1; status = a === 1 ? 'UNDELIVERED_1ST_ATTEMPT' : a === 2 ? 'UNDELIVERED_2ND_ATTEMPT' : a === 3 ? 'UNDELIVERED_3RD_ATTEMPT' : 'UNDELIVERED';
+              const a = computedAttempt || 1;
+              status = a === 1 ? 'UNDELIVERED_1ST_ATTEMPT' : a === 2 ? 'UNDELIVERED_2ND_ATTEMPT' : a === 3 ? 'UNDELIVERED_3RD_ATTEMPT' : 'UNDELIVERED';
+              computedAttempt = a;
             }
             const statusChanged = status !== o.status;
             const update = { status };
+            if (computedAttempt > 0) update.delivery_attempt = computedAttempt;
             if (!o.courier_name && o.awb_code) { const g = guessCourierByAwb(o.awb_code); if (g) update.courier_name = g; }
             if (statusChanged) {
               // Status changed — derive real timestamp from history, fall back to now
@@ -2082,10 +2160,14 @@ export const runSyncInBackground = async (mode = 'quick') => {
               update.status_updated_at = o.status_updated_at || new Date();
             }
             if (status === 'DELIVERED') {
-              let delAt = null;
-              if (tracking.history) { const de = tracking.history.find(h => h.system_status_code === 'DEL' || (h.system_status_name || '').toLowerCase() === 'delivered' || (h.status || '').toLowerCase() === 'delivered'); if (de?.date || de?.timestamp) delAt = parseShipMaxxDate(de.date || de.timestamp); }
-              if (delAt) { update.delivered_at = delAt; update.status_updated_at = delAt; }
-              else { const dd = await Order.findOne({ _id: o._id }).select('delivered_at status_updated_at').lean(); update.delivered_at = dd?.delivered_at || dd?.status_updated_at || update.status_updated_at || o.status_updated_at || new Date(); }
+              const delAt = extractDeliveredAt(tracking);
+              if (delAt) {
+                update.delivered_at = delAt;
+                update.status_updated_at = delAt;
+              } else {
+                const dd = await Order.findOne({ _id: o._id }).select('delivered_at status_updated_at').lean();
+                update.delivered_at = dd?.delivered_at || dd?.status_updated_at || update.status_updated_at || o.status_updated_at || new Date();
+              }
             }
             await Order.updateWithTransaction({ _id: o._id }, { $set: update });
             if (status === 'DELIVERED' && o.status !== 'DELIVERED') {
@@ -4190,8 +4272,11 @@ export const getNdrStats = catchAsync(async (req, res) => {
 });
 
 // ── NDR ───────────────────────────────────────────────────────────────────────
+const VALID_NDR_ACTIONS = ['reattempt', 'rto', 'escalate', 'follow_up'];
+const VALID_NDR_STATUSES = ['pending', 'action_requested', 'closed'];
+
 export const getNdrList = catchAsync(async (req, res) => {
-  const { from, to, month, year, view, page = 1, limit = 100 } = req.query;
+  const { from, to, month, year, view, status, ndr_status, page = 1, limit = 100 } = req.query;
   const summary = await getShipmaxxPeriodStats(from, to, month, year);
 
   // If user requests RTO, Delivered, or All Initiated shipments directly in the table
@@ -4272,8 +4357,13 @@ export const getNdrList = catchAsync(async (req, res) => {
 
   let liveShipments = null;
   try {
-    const response = await smx.getNdrList(req.query);
-    const list = response?.shipments || response?.data?.shipments || response?.data || response?.items || [];
+    const apiParams = {};
+    const requestedNdrStatus = String(ndr_status || status || '').trim().toLowerCase();
+    if (VALID_NDR_STATUSES.includes(requestedNdrStatus)) {
+      apiParams.status = requestedNdrStatus;
+    }
+    const response = await smx.getNdrList(apiParams);
+    const list = response?.shipments || response?.data?.shipments || response?.data?.data || response?.data || response?.items || response?.ndr || [];
     if (Array.isArray(list) && list.length > 0) {
       liveShipments = list;
     }
@@ -4283,7 +4373,7 @@ export const getNdrList = catchAsync(async (req, res) => {
 
   if (liveShipments && liveShipments.length > 0) {
     summary.ndr = liveShipments.length;
-    const awbs = liveShipments.map(s => s.awb).filter(Boolean);
+    const awbs = liveShipments.map(s => s.awb || s.awb_code).filter(Boolean);
     const localOrders = awbs.length > 0
       ? await Order.find({ awb_code: { $in: awbs } })
           .select('awb_code order_id billing_phone billing_customer_name department order_items problem notes comments courier_reason')
@@ -4296,33 +4386,37 @@ export const getNdrList = catchAsync(async (req, res) => {
     }
 
     const formatted = liveShipments.map(s => {
-      const lo = localMap.get(s.awb);
+      const awbCode = s.awb || s.awb_code || '';
+      const lo = localMap.get(awbCode);
       const dept = lo ? detectOrderDepartment(lo) : (s.products?.[0]?.name?.toLowerCase().includes('piles') ? 'piles' : 'migraine');
       const staffComment = lo?.comments?.length > 0 ? lo.comments[lo.comments.length - 1] : null;
-      const deliveryReason = s.reason || s.attemptStatus || lo?.courier_reason || 'Delivery Attempt Failed';
+      const deliveryReason = s.reason || s.ndr_reason || s.attemptStatus || lo?.courier_reason || 'Delivery Attempt Failed';
+      const ndrId = s.ndr_id ?? s.id ?? s._id ?? lo?.shipmaxx_ndr_id ?? lo?._id;
 
       return {
-        awb_code: s.awb,
-        channel_order_id: s.orderId || lo?.order_id || '—',
-        order_id: s.orderId || lo?.order_id || '—',
-        shipment_id: s.id || lo?._id,
-        customer_name: s.customer?.name || lo?.billing_customer_name || '—',
-        customer_phone: s.customer?.phone || lo?.billing_phone || '',
-        courier_name: s.courier || s.actionBy || (lo ? guessCourierByAwb(lo.awb_code) : ''),
+        ndr_id: ndrId ? String(ndrId) : '',
+        awb_code: awbCode,
+        channel_order_id: s.orderId || s.order_id || lo?.order_id || '—',
+        order_id: s.orderId || s.order_id || lo?.order_id || '—',
+        shipment_id: s.shipment_id || s.id || lo?._id,
+        customer_name: s.customer?.name || s.customer_name || lo?.billing_customer_name || '—',
+        customer_phone: s.customer?.phone || s.customer_phone || lo?.billing_phone || '',
+        courier_name: s.courier || s.courier_name || s.actionBy || (lo ? guessCourierByAwb(lo.awb_code) : ''),
         action_by: s.actionBy || s.courier || '',
         status: s.status || s.attemptStatus || 'UNDELIVERED',
+        ndr_status: s.ndr_status || (VALID_NDR_STATUSES.includes(String(s.status || '').toLowerCase()) ? String(s.status).toLowerCase() : 'pending'),
         // DELIVERY BOY / COURIER REASON:
         reason: deliveryReason,
         delivery_boy_reason: deliveryReason,
         staff_remark: staffComment?.text || null,
         staff_remark_by: staffComment?.createdBy?.name || null,
-        attempts: Number(s.attemptNumber) || (s.attempts_used ?? 1),
-        ndr_raised_at: s.ndrRaisedDate || (s.attemptDate ? `${s.attemptDate} ${s.attemptTime || ''}`.trim() : null),
-        payment_method: s.paymentMethod,
-        address: s.customer?.address,
-        pincode: s.customer?.pincode,
-        city: s.customer?.city,
-        state: s.customer?.state,
+        attempts: Number(s.attemptNumber || s.attempts) || (s.attempts_used ?? 1),
+        ndr_raised_at: s.ndrRaisedDate || s.ndr_raised_at || s.created_at || (s.attemptDate ? `${s.attemptDate} ${s.attemptTime || ''}`.trim() : null),
+        payment_method: s.paymentMethod || s.payment_method,
+        address: s.customer?.address || s.address,
+        pincode: s.customer?.pincode || s.pincode,
+        city: s.customer?.city || s.city,
+        state: s.customer?.state || s.state,
         department: dept,
         can_retry: s.can_retry,
         can_rto: s.can_rto,
@@ -4356,6 +4450,7 @@ export const getNdrList = catchAsync(async (req, res) => {
     const deliveryBoyReason = o.courier_reason || o.problem || o.notes || 'Delivery Attempt Failed';
 
     return {
+      ndr_id: o.shipmaxx_ndr_id ? String(o.shipmaxx_ndr_id) : String(o._id),
       awb_code: o.awb_code,
       channel_order_id: o.order_id,
       order_id: o.order_id,
@@ -4365,6 +4460,7 @@ export const getNdrList = catchAsync(async (req, res) => {
       courier_name: o.courier_name || guessCourierByAwb(o.awb_code),
       action_by: o.courier_action_by || o.courier_name || '',
       status: o.status,
+      ndr_status: 'pending',
       // DELIVERY BOY REASON:
       reason: deliveryBoyReason,
       delivery_boy_reason: deliveryBoyReason,
@@ -4386,30 +4482,35 @@ export const ndrAction = catchAsync(async (req, res) => {
   const ndr_id = req.params.ndr_id || req.body.ndr_id || req.body.awb;
   const { action, notes } = req.body;
   if (!ndr_id) {
-    return res.status(400).json(new ApiResponse(400, null, 'ndr_id or awb is required'));
+    return res.status(400).json(new ApiResponse(400, null, 'ndr_id is required'));
   }
-  if (!action) {
-    return res.status(400).json(new ApiResponse(400, null, 'action is required'));
+  const normalizedAction = String(action || '').trim().toLowerCase();
+  if (!VALID_NDR_ACTIONS.includes(normalizedAction)) {
+    return res.status(400).json(new ApiResponse(400, null, `action must be one of: ${VALID_NDR_ACTIONS.join(', ')}`));
   }
 
-  // Call external Losung API
-  const response = await smx.ndrAction(ndr_id, { action, notes });
+  // Find matching local order (if any) so we can resolve shipmaxx_ndr_id & log the action
+  const isObjId = mongoose.isValidObjectId(ndr_id);
+  const order = await Order.findOne({
+    $or: [
+      ...(isObjId ? [{ _id: ndr_id }] : []),
+      { shipmaxx_ndr_id: String(ndr_id) },
+      { order_id: String(ndr_id) },
+      { awb_code: String(ndr_id) }
+    ]
+  });
+  const targetNdrId = String(order?.shipmaxx_ndr_id || ndr_id);
+
+  // Call external ShipMaxx/Losung API: POST /ndr/{ndr_id}/action
+  const payload = { action: normalizedAction };
+  if (notes) payload.notes = notes;
+  const response = await smx.ndrAction(targetNdrId, payload);
 
   // Log action locally in our DB
   try {
-    const isObjId = mongoose.isValidObjectId(ndr_id);
-    const query = {
-      $or: [
-        ...(isObjId ? [{ _id: ndr_id }] : []),
-        { order_id: String(ndr_id) },
-        { awb_code: String(ndr_id) },
-        { shipmaxx_ndr_id: String(ndr_id) }
-      ]
-    };
-    const order = await Order.findOne(query);
     if (order) {
       const comment = {
-        text: `[NDR Action Request] Action: ${action.toUpperCase()}. Notes: ${notes || 'None'}`,
+        text: `[NDR Action Request] Action: ${normalizedAction.toUpperCase()}. Notes: ${notes || 'None'}`,
         type: 'system',
         section: 'NDR',
         createdBy: req.user._id,
@@ -4435,16 +4536,21 @@ export const ndrBulkAction = catchAsync(async (req, res) => {
   if (ndr_ids.length > 10) {
     return res.status(400).json(new ApiResponse(400, null, 'Maximum 10 NDR IDs allowed per request'));
   }
-  if (!action) {
-    return res.status(400).json(new ApiResponse(400, null, 'action is required'));
+  const normalizedAction = String(action || '').trim().toLowerCase();
+  if (!VALID_NDR_ACTIONS.includes(normalizedAction)) {
+    return res.status(400).json(new ApiResponse(400, null, `action must be one of: ${VALID_NDR_ACTIONS.join(', ')}`));
   }
 
-  // Call external Losung API
-  const response = await smx.ndrBulkAction({ ndr_ids, action, notes });
+  const cleanIds = ndr_ids.map(id => String(id).trim()).filter(Boolean);
+  const payload = { ndr_ids: cleanIds, action: normalizedAction };
+  if (notes) payload.notes = notes;
+
+  // Call external ShipMaxx/Losung API: POST /ndr/bulk-action
+  const response = await smx.ndrBulkAction(payload);
 
   // Log actions locally in our DB
   try {
-    for (const ndr_id of ndr_ids) {
+    for (const ndr_id of cleanIds) {
       const isObjId = mongoose.isValidObjectId(ndr_id);
       const query = {
         $or: [
@@ -4457,7 +4563,7 @@ export const ndrBulkAction = catchAsync(async (req, res) => {
       const order = await Order.findOne(query);
       if (order) {
         const comment = {
-          text: `[Bulk NDR Action Request] Action: ${action.toUpperCase()}. Notes: ${notes || 'None'}`,
+          text: `[Bulk NDR Action Request] Action: ${normalizedAction.toUpperCase()}. Notes: ${notes || 'None'}`,
           type: 'system',
           section: 'NDR',
           createdBy: req.user._id,
