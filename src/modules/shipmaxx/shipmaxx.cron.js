@@ -309,7 +309,10 @@ export const runCronSync = async () => {
                 }).catch(() => {});
               }
             }
-            await Order.updateWithTransaction({ _id: o._id }, { $set: update }).catch(() => {});
+            const attemptChanged = computedAttempt > 0 && computedAttempt !== (o.delivery_attempt || 0);
+            if (statusChanged || attemptChanged) {
+              await Order.updateWithTransaction({ _id: o._id }, { $set: update }).catch(() => {});
+            }
 
             if (status === 'DELIVERED' && o.status !== 'DELIVERED') {
               onOrderDelivered(o._id, update.delivered_at || new Date()).catch(() => {});

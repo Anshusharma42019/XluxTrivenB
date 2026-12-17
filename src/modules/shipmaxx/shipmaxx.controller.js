@@ -647,7 +647,8 @@ export const syncLiveNdrsToDb = async () => {
         .lean();
       if (!existing || protectedStatuses.includes(existing.status)) continue;
 
-      const attempt = Number(s.attemptNumber || s.attempts_used || existing.delivery_attempt || 1) || 1;
+      const apiAttempt = Number(s.attemptNumber || s.attempts_used || 1) || 1;
+      const attempt = Math.max(apiAttempt, Number(existing.delivery_attempt || 0), 1);
       const ndrStatus = attempt === 1 ? 'UNDELIVERED_1ST_ATTEMPT'
         : attempt === 2 ? 'UNDELIVERED_2ND_ATTEMPT'
         : attempt === 3 ? 'UNDELIVERED_3RD_ATTEMPT'
@@ -674,10 +675,19 @@ export const syncLiveNdrsToDb = async () => {
         continue;
       }
 
+      const targetStatus = existing.status === 'DELIVERY_EXCEPTION' ? 'DELIVERY_EXCEPTION' : ndrStatus;
+      const targetAttempt = Math.max(attempt, Number(existing.delivery_attempt || 0));
+      const statusChanged = targetStatus !== existing.status;
+
+      // Only write if status or attempt actually changed (prevents unnecessary DB churn)
+      if (!statusChanged && targetAttempt === (existing.delivery_attempt || 0)) {
+        continue;
+      }
+
       const update = {
-        status: existing.status === 'DELIVERY_EXCEPTION' ? 'DELIVERY_EXCEPTION' : ndrStatus,
-        delivery_attempt: Math.max(attempt, Number(existing.delivery_attempt || 0)),
-        ...(statusUpdatedAt ? { status_updated_at: statusUpdatedAt } : {}),
+        status: targetStatus,
+        delivery_attempt: targetAttempt,
+        ...(statusChanged && statusUpdatedAt ? { status_updated_at: statusUpdatedAt } : {}),
         ...(s.id ? { shipmaxx_ndr_id: String(s.id) } : {}),
         ...(s.reason ? { courier_reason: s.reason } : {}),
         ...(s.actionBy || s.courier ? { courier_action_by: s.actionBy || s.courier } : {})
@@ -2233,6 +2243,11 @@ export const runSyncInBackground = async (mode = 'quick') => {
                 const dd = await Order.findOne({ _id: o._id }).select('delivered_at status_updated_at').lean();
                 update.delivered_at = dd?.delivered_at || dd?.status_updated_at || update.status_updated_at || o.status_updated_at || new Date();
               }
+            }
+            const attemptChanged = computedAttempt > 0 && computedAttempt !== (o.delivery_attempt || 0);
+            const courierMissing = !o.courier_name && o.awb_code && guessCourierByAwb(o.awb_code);
+            if (!statusChanged && !attemptChanged && !courierMissing) {
+              return;
             }
             await Order.updateWithTransaction({ _id: o._id }, { $set: update });
             if (status === 'DELIVERED' && o.status !== 'DELIVERED') {
