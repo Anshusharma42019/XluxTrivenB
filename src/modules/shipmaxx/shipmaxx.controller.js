@@ -655,9 +655,23 @@ export const syncLiveNdrsToDb = async () => {
 
       const rawDate = s.ndrRaisedDate || (s.attemptDate ? `${s.attemptDate} ${s.attemptTime || '00:00:00'}`.trim() : null);
       let statusUpdatedAt = existing.status_updated_at;
+      let ndrDate = null;
       if (rawDate) {
         const parsed = new Date(String(rawDate).replace(' ', 'T') + (String(rawDate).includes('+') || String(rawDate).includes('Z') ? '' : '+05:30'));
-        if (!isNaN(parsed.getTime())) statusUpdatedAt = parsed;
+        if (!isNaN(parsed.getTime())) {
+          ndrDate = parsed;
+          statusUpdatedAt = parsed;
+        }
+      }
+
+      // If order already moved to OUT_FOR_DELIVERY (or IN_TRANSIT) after this NDR was raised, do not revert it
+      if (
+        (existing.status === 'OUT_FOR_DELIVERY' || existing.status === 'IN_TRANSIT') &&
+        existing.status_updated_at &&
+        ndrDate &&
+        new Date(existing.status_updated_at) > ndrDate
+      ) {
+        continue;
       }
 
       const update = {
