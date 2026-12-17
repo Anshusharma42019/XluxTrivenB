@@ -389,8 +389,8 @@ router.post('/auth/set-password', auth(), c.setPassword);
 
 // ── Orders (specific routes BEFORE parameterized) ─────────────────────────────
 router.get('/orders', auth(), cacheMiddleware(30), c.getOrders);
-router.get('/orders/stats', cacheMiddleware(30), c.getDeliveredStats);
-router.get('/orders/status', auth(), cacheMiddleware(30), c.getStatusOrders);
+router.get('/orders/stats', c.getDeliveredStats);
+router.get('/orders/status', auth(), c.getStatusOrders);
 router.get('/orders/delivered', cacheMiddleware(30), c.getDeliveredOrders);
 router.get('/orders/delivered-schema', auth(), c.getDeliveredOrdersFromSchema);
 router.get('/orders/in-transit-schema', auth(), c.getInTransitOrdersFromSchema);
