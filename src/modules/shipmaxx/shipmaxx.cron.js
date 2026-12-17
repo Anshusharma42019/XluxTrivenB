@@ -2,7 +2,7 @@ import cron from 'node-cron';
 import mongoose from 'mongoose';
 import { ShipmaxxOrder as Order } from './models/shipmaxxOrder.model.js';
 import smx from './shipmaxx.service.js';
-import { normalizeShipmaxxStatus, parseShipMaxxDate, extractStatusUpdatedAt, extractDeliveredAt, setAutoFollowUps, onOrderDelivered } from './shipmaxx.controller.js';
+import { normalizeShipmaxxStatus, parseShipMaxxDate, extractStatusUpdatedAt, extractDeliveredAt, syncLiveNdrsToDb, setAutoFollowUps, onOrderDelivered } from './shipmaxx.controller.js';
 import { generateReorderCommissions } from '../shiprocket/shiprocket.controller.js';
 import { Lead } from '../lead/lead.model.js';
 import { sendWhatsAppMessage } from '../interakt/interakt.service.js';
@@ -83,18 +83,23 @@ export const runCronSync = async () => {
           
           let statusUpdatedAt = s.date_added ? new Date(s.date_added) : new Date();
           let finalStatus = newStatus;
-          
+          const isGenericUndelivered = (st) => /^(undelivered|undelivered_attempt_failure|undelivered_failure)$/i.test(st);
+          const isSpecificUndelivered = (st) => /^undelivered_\d(st|nd|rd)_attempt$/i.test(st);
+          let shouldUpdateStatus = true;
           const protectedStatuses = ['DELIVERED', 'RTO_DELIVERED'];
           if (existing) {
+            if (newStatus === 'UNKNOWN') {
+              continue;
+            }
             if (protectedStatuses.includes(existing.status)) {
-              statusUpdatedAt = existing.status_updated_at || statusUpdatedAt;
-            } else if (newStatus !== existing.status && newStatus !== 'UNKNOWN') {
+              shouldUpdateStatus = false;
+            } else if (isSpecificUndelivered(existing.status) && isGenericUndelivered(finalStatus)) {
+              shouldUpdateStatus = false;
+            }
+            if (shouldUpdateStatus && newStatus !== existing.status) {
               statusUpdatedAt = new Date();
             } else {
               statusUpdatedAt = existing.status_updated_at || statusUpdatedAt;
-            }
-            if (newStatus === 'UNKNOWN') {
-              continue;
             }
           }
           
@@ -104,17 +109,6 @@ export const runCronSync = async () => {
             platform: 'shipmaxx',
             status_updated_at: statusUpdatedAt,
           };
-
-          const isGenericUndelivered = (st) => /^(undelivered|undelivered_attempt_failure|undelivered_failure)$/i.test(st);
-          const isSpecificUndelivered = (st) => /^undelivered_\d(st|nd|rd)_attempt$/i.test(st);
-          let shouldUpdateStatus = true;
-          if (existing) {
-            if (protectedStatuses.includes(existing.status)) {
-              shouldUpdateStatus = false;
-            } else if (isSpecificUndelivered(existing.status) && isGenericUndelivered(finalStatus)) {
-              shouldUpdateStatus = false;
-            }
-          }
           if (shouldUpdateStatus) {
             updateData.status = finalStatus;
           }
@@ -237,6 +231,9 @@ export const runCronSync = async () => {
       console.error('[Cron] Error fetching new ShipMaxx orders:', err.message);
     }
 
+    // 1.7. Sync live GET /ndr records so today's NDR & attempt counts match ShipMaxx
+    await syncLiveNdrsToDb().catch(() => {});
+
     const activeOrders = await Order.find({
       platform: 'shipmaxx',
       is_manual_bill: { $ne: true },
@@ -285,13 +282,12 @@ export const runCronSync = async () => {
             }
 
             const statusChanged = status !== o.status;
+            const isNdrStatus = /^(undelivered|delivery_exception)/i.test(status);
             let actualUpdatedAt;
-            if (statusChanged) {
-              if (tracking.history && Array.isArray(tracking.history) && tracking.history.length > 0) {
-                actualUpdatedAt = extractStatusUpdatedAt(tracking, status);
-              } else {
-                actualUpdatedAt = new Date();
-              }
+            if ((statusChanged || isNdrStatus) && tracking.history && Array.isArray(tracking.history) && tracking.history.length > 0) {
+              actualUpdatedAt = extractStatusUpdatedAt(tracking, status);
+            } else if (statusChanged) {
+              actualUpdatedAt = new Date();
             } else {
               actualUpdatedAt = o.status_updated_at || new Date();
             }

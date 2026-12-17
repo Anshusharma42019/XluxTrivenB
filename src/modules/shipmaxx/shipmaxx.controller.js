@@ -631,6 +631,53 @@ export const parseShipMaxxDate = (dateStr) => {
   return new Date(dateStr);
 };
 
+export const syncLiveNdrsToDb = async () => {
+  try {
+    const ndrRes = await smx.getNdrList({});
+    const liveList = ndrRes?.shipments || ndrRes?.data?.shipments || ndrRes?.data?.data || ndrRes?.data || ndrRes?.items || [];
+    if (!Array.isArray(liveList) || liveList.length === 0) return 0;
+
+    let synced = 0;
+    const protectedStatuses = ['DELIVERED', 'RTO_DELIVERED', 'RTO_INTRANSIT', 'RTO_INITIATED'];
+    for (const s of liveList) {
+      const awb = s.awb || s.awb_code;
+      if (!awb) continue;
+      const existing = await Order.findOne({ awb_code: String(awb), platform: 'shipmaxx' })
+        .select('_id status delivery_attempt status_updated_at')
+        .lean();
+      if (!existing || protectedStatuses.includes(existing.status)) continue;
+
+      const attempt = Number(s.attemptNumber || s.attempts_used || existing.delivery_attempt || 1) || 1;
+      const ndrStatus = attempt === 1 ? 'UNDELIVERED_1ST_ATTEMPT'
+        : attempt === 2 ? 'UNDELIVERED_2ND_ATTEMPT'
+        : attempt === 3 ? 'UNDELIVERED_3RD_ATTEMPT'
+        : 'UNDELIVERED';
+
+      const rawDate = s.ndrRaisedDate || (s.attemptDate ? `${s.attemptDate} ${s.attemptTime || '00:00:00'}`.trim() : null);
+      let statusUpdatedAt = existing.status_updated_at;
+      if (rawDate) {
+        const parsed = new Date(String(rawDate).replace(' ', 'T') + (String(rawDate).includes('+') || String(rawDate).includes('Z') ? '' : '+05:30'));
+        if (!isNaN(parsed.getTime())) statusUpdatedAt = parsed;
+      }
+
+      const update = {
+        status: existing.status === 'DELIVERY_EXCEPTION' ? 'DELIVERY_EXCEPTION' : ndrStatus,
+        delivery_attempt: Math.max(attempt, Number(existing.delivery_attempt || 0)),
+        ...(statusUpdatedAt ? { status_updated_at: statusUpdatedAt } : {}),
+        ...(s.id ? { shipmaxx_ndr_id: String(s.id) } : {}),
+        ...(s.reason ? { courier_reason: s.reason } : {}),
+        ...(s.actionBy || s.courier ? { courier_action_by: s.actionBy || s.courier } : {})
+      };
+      await Order.updateWithTransaction({ _id: existing._id }, { $set: update }).catch(() => {});
+      synced++;
+    }
+    return synced;
+  } catch (err) {
+    console.warn('[syncLiveNdrsToDb] Error:', err.message);
+    return 0;
+  }
+};
+
 export const extractDeliveredAt = (tracking) => {
   if (!tracking) return null;
   const direct = tracking.delivered_at || tracking.delivered_date || tracking.delivery_date || tracking.pod_date;
@@ -1250,12 +1297,12 @@ export const debugSync = catchAsync(async (req, res) => {
 // should still show as OFD today. Filtering by date would hide them.
 const TERMINAL_STATUSES_RE = /^(delivered|rto_delivered|cancelled|canceled|DEL|RTD)$/i;
 
-// Statuses that represent a discrete delivery ATTEMPT/EVENT event — date-filter these
-const ATTEMPT_STATUSES_RE = /^(undelivered_1st_attempt|undelivered_2nd_attempt|undelivered_3rd_attempt|undelivered|undelivered_attempt_failure|undelivered_failure|pickup_failed|pickup_cancelled|delivery_exception)$/i;
+// Statuses that represent a discrete pickup failure event — date-filter these
+const ATTEMPT_STATUSES_RE = /^(pickup_failed|pickup_cancelled)$/i;
 
-// Pipeline/live statuses — always show current count regardless of date
+// Pipeline/live statuses (including active unresolved NDRs) — always show current count regardless of date
 // These represent WHERE orders ARE now, not WHAT happened on a specific day
-const PIPELINE_STATUSES_RE = /^(new|pickup_scheduled|shipped|in_transit|rto_initiated|rto_in_transit|rto_intransit|rto_ofd|rto_undelivered|received_at_rts_hub|recd_at_dc_rts|rto_int|rto_it|rto-it|out_for_pickup|pickup_done|reached_at_destination_hub|reached_back_at_seller_city|misrouted|damaged|lost|shipment_booked|invoiced|spb|spd|int|ofp|pkd|rto|rra|run|out_for_delivery|ofd)$/i;
+const PIPELINE_STATUSES_RE = /^(new|pickup_scheduled|shipped|in_transit|rto_initiated|rto_in_transit|rto_intransit|rto_ofd|rto_undelivered|received_at_rts_hub|recd_at_dc_rts|rto_int|rto_it|rto-it|out_for_pickup|pickup_done|reached_at_destination_hub|reached_back_at_seller_city|misrouted|damaged|lost|shipment_booked|invoiced|spb|spd|int|ofp|pkd|rto|rra|run|out_for_delivery|ofd|undelivered_1st_attempt|undelivered_2nd_attempt|undelivered_3rd_attempt|undelivered|undelivered_attempt_failure|undelivered_failure|delivery_exception)$/i;
 
 export const getDeliveredStats = catchAsync(async (req, res) => {
   const { from, to, department } = req.query;
@@ -1961,30 +2008,28 @@ export const runSyncInBackground = async (mode = 'quick') => {
             const existing = await Order.findOne(query).select('status status_updated_at payment_method courier_name order_items createdAt').lean();
             let statusUpdatedAt = s.date_added ? new Date(s.date_added) : new Date();
             let finalStatus = newStatus;
-            const protectedStatuses = ['DELIVERED', 'RTO_DELIVERED'];
-            if (existing) {
-              if (protectedStatuses.includes(existing.status)) {
-                statusUpdatedAt = existing.status_updated_at || statusUpdatedAt;
-              } else if (newStatus !== existing.status && newStatus !== 'UNKNOWN') {
-                statusUpdatedAt = new Date();
-              } else {
-                statusUpdatedAt = existing.status_updated_at || statusUpdatedAt;
-              }
-              if (newStatus === 'UNKNOWN') finalStatus = existing.status;
-            }
-
-            const updateData = { order_id: String(s.order_id || s.awb), awb_code: String(s.awb || ''), platform: 'shipmaxx', status_updated_at: statusUpdatedAt };
-
             const isGenericUndelivered = (st) => /^(undelivered|undelivered_attempt_failure|undelivered_failure)$/i.test(st);
             const isSpecificUndelivered = (st) => /^undelivered_\d(st|nd|rd)_attempt$/i.test(st);
             let shouldUpdateStatus = true;
+            const protectedStatuses = ['DELIVERED', 'RTO_DELIVERED'];
             if (existing) {
               if (protectedStatuses.includes(existing.status)) {
                 shouldUpdateStatus = false;
               } else if (isSpecificUndelivered(existing.status) && isGenericUndelivered(finalStatus)) {
                 shouldUpdateStatus = false;
               }
+              if (newStatus === 'UNKNOWN') {
+                finalStatus = existing.status;
+                shouldUpdateStatus = false;
+              }
+              if (shouldUpdateStatus && newStatus !== existing.status && newStatus !== 'UNKNOWN') {
+                statusUpdatedAt = new Date();
+              } else {
+                statusUpdatedAt = existing.status_updated_at || statusUpdatedAt;
+              }
             }
+
+            const updateData = { order_id: String(s.order_id || s.awb), awb_code: String(s.awb || ''), platform: 'shipmaxx', status_updated_at: statusUpdatedAt };
             if (shouldUpdateStatus) {
               updateData.status = finalStatus;
             }
@@ -2102,6 +2147,11 @@ export const runSyncInBackground = async (mode = 'quick') => {
       } catch (err) { }
       console.log(`[Sync Full] Import done (${Math.round((Date.now() - syncStart) / 1000)}s)`);
     }
+    // ─── Sync live GET /ndr records first for accurate today NDR & attempt counts ──
+    if (!isTimedOut()) {
+      await syncLiveNdrsToDb();
+    }
+
     // ─── Track active orders + recent delivered orders (to fix any inaccurate delivered_at) ──
     if (!isTimedOut()) {
       const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
@@ -2150,11 +2200,12 @@ export const runSyncInBackground = async (mode = 'quick') => {
             const update = { status };
             if (computedAttempt > 0) update.delivery_attempt = computedAttempt;
             if (!o.courier_name && o.awb_code) { const g = guessCourierByAwb(o.awb_code); if (g) update.courier_name = g; }
-            if (statusChanged) {
-              // Status changed — derive real timestamp from history, fall back to now
-              update.status_updated_at = tracking.history?.length > 0
-                ? extractStatusUpdatedAt(tracking, status)
-                : new Date();
+            const isNdrStatus = /^(undelivered|delivery_exception)/i.test(status);
+            if ((statusChanged || isNdrStatus) && tracking.history?.length > 0) {
+              // Derive real timestamp from ShipMaxx history
+              update.status_updated_at = extractStatusUpdatedAt(tracking, status);
+            } else if (statusChanged) {
+              update.status_updated_at = new Date();
             } else {
               // Status unchanged — preserve existing timestamp, do NOT re-stamp with today
               update.status_updated_at = o.status_updated_at || new Date();
