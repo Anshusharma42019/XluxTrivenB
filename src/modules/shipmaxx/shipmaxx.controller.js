@@ -2191,7 +2191,7 @@ export const runSyncInBackground = async (mode = 'quick') => {
               }
               if (attemptDays.size > computedAttempt) computedAttempt = attemptDays.size;
             }
-            if (status === 'UNDELIVERED' || status === 'UNDELIVERED_ATTEMPT_FAILURE' || status === 'UNDELIVERED_FAILURE' || (ndrKw.some(k => status.includes(k)) && !status.includes('DELIVERED'))) {
+            if (status !== 'DELIVERY_EXCEPTION' && (status === 'UNDELIVERED' || status === 'UNDELIVERED_ATTEMPT_FAILURE' || status === 'UNDELIVERED_FAILURE' || (ndrKw.some(k => status.includes(k)) && !status.includes('DELIVERED')))) {
               const a = computedAttempt || 1;
               status = a === 1 ? 'UNDELIVERED_1ST_ATTEMPT' : a === 2 ? 'UNDELIVERED_2ND_ATTEMPT' : a === 3 ? 'UNDELIVERED_3RD_ATTEMPT' : 'UNDELIVERED';
               computedAttempt = a;
