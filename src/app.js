@@ -97,13 +97,39 @@ app.use("/api/v1", routes);
 
 // Pincode proxy — avoids CORS/referrer issues with external API
 app.get("/api/v1/pincode/:pin", async (req, res) => {
-  try {
-    const response = await fetch(`http://www.postalpincode.in/api/pincode/${req.params.pin}`);
-    const data = await response.json();
-    res.json(data);
-  } catch {
-    res.status(502).json({ error: "Failed to fetch pincode data" });
+  const pin = String(req.params.pin || "").trim();
+  if (!/^\d{6}$/.test(pin)) {
+    return res.status(400).json({ Status: "Error", Message: "Invalid 6-digit pincode" });
   }
+
+  const urls = [
+    `https://api.postalpincode.in/pincode/${pin}`,
+    `http://www.postalpincode.in/api/pincode/${pin}`,
+  ];
+
+  let lastError = null;
+  for (const url of urls) {
+    try {
+      const response = await fetch(url, {
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "XluxTriven-Backend/1.0",
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!response.ok) {
+        lastError = new Error(`Upstream ${url} returned ${response.status}`);
+        continue;
+      }
+      const data = await response.json();
+      return res.json(data);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  console.error("[Pincode Proxy] Failed for", pin, lastError?.message);
+  return res.status(502).json({ error: "Failed to fetch pincode data" });
 });
 
 // send back a 404 error for any unknown api request
