@@ -3437,13 +3437,14 @@ export const completeFollowUp = catchAsync(async (req, res) => {
 });
 
 export const getCompletedFollowUps = catchAsync(async (req, res) => {
-  const { search, page = 1, per_page = 20, not_interested } = req.query;
+  const { search, page = 1, per_page = 20, not_interested, date_filter, custom_date, custom_month } = req.query;
   const isNotInterestedTab = not_interested === 'true' || not_interested === true;
   const match = isNotInterestedTab
     ? { platform: 'shipmaxx', status: /^(delivered|del)$/i, not_interested: true }
     : { platform: 'shipmaxx', status: /^(delivered|del)$/i, followup_done: true, not_interested: { $ne: true } };
-  if (req.user?.role === 'support') {
-    match.support_staff = req.user._id;
+  if (isNotInterestedTab && req.user?.role === 'support') {
+    const uid = String(req.user._id || '');
+    match.support_staff = mongoose.Types.ObjectId.isValid(uid) ? new mongoose.Types.ObjectId(uid) : uid;
   }
   if (search && search.trim()) {
     const s = search.trim();
@@ -3455,20 +3456,134 @@ export const getCompletedFollowUps = catchAsync(async (req, res) => {
     ];
   }
 
+  let dateMatchStage = null;
+  if (!isNotInterestedTab && date_filter && date_filter !== 'all') {
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    if (date_filter === 'today') {
+      dateMatchStage = { _sortDate: { $gte: startOfToday, $lte: endOfToday } };
+    } else if (date_filter === 'yesterday') {
+      const startY = new Date(startOfToday.getTime() - 86400000);
+      const endY = new Date(endOfToday.getTime() - 86400000);
+      dateMatchStage = { _sortDate: { $gte: startY, $lte: endY } };
+    } else if (date_filter === 'week') {
+      const startW = new Date(startOfToday.getTime() - 6 * 86400000);
+      dateMatchStage = { _sortDate: { $gte: startW, $lte: endOfToday } };
+    } else if (date_filter === 'month') {
+      let y = now.getFullYear();
+      let m = now.getMonth();
+      if (custom_month && /^\d{4}-\d{2}$/.test(custom_month)) {
+        const [yy, mm] = custom_month.split('-').map(Number);
+        y = yy;
+        m = mm - 1;
+      }
+      const startM = new Date(y, m, 1, 0, 0, 0, 0);
+      const endM = new Date(y, m + 1, 0, 23, 59, 59, 999);
+      dateMatchStage = { _sortDate: { $gte: startM, $lte: endM } };
+    } else if (date_filter === 'overdue') {
+      dateMatchStage = { _sortDate: { $lt: startOfToday } };
+    } else if (date_filter === 'custom' && custom_date) {
+      const cd = new Date(custom_date);
+      if (!isNaN(cd.getTime())) {
+        const startC = new Date(cd.getFullYear(), cd.getMonth(), cd.getDate(), 0, 0, 0, 0);
+        const endC = new Date(cd.getFullYear(), cd.getMonth(), cd.getDate(), 23, 59, 59, 999);
+        dateMatchStage = { _sortDate: { $gte: startC, $lte: endC } };
+      }
+    }
+  }
+
   const skip = (Number(page) - 1) * Number(per_page);
-  const [orders, total] = await Promise.all([
-    Order.find(match)
+  const limitNum = Number(per_page);
+
+  let orders = [];
+  let total = 0;
+  let groupedMeta = null;
+
+  if (!isNotInterestedTab) {
+    const aggRes = await Order.aggregate([
+      { $match: match },
+      {
+        $addFields: {
+          _cleanPhone: {
+            $let: {
+              vars: {
+                digits: {
+                  $reduce: {
+                    input: { $regexFindAll: { input: { $ifNull: ['$billing_phone', ''] }, regex: '[0-9]+' } },
+                    initialValue: '',
+                    in: { $concat: ['$$value', '$$this.match'] }
+                  }
+                }
+              },
+              in: {
+                $cond: [
+                  { $gte: [{ $strLenCP: '$$digits' }, 10] },
+                  { $substrCP: ['$$digits', { $subtract: [{ $strLenCP: '$$digits' }, 10] }, 10] },
+                  { $cond: [{ $gt: [{ $strLenCP: '$$digits' }, 0] }, '$$digits', { $toString: '$_id' }] }
+                ]
+              }
+            }
+          },
+          _sortDate: { $ifNull: ['$delivered_at', { $ifNull: ['$status_updated_at', '$createdAt'] }] }
+        }
+      },
+      { $sort: { _sortDate: -1 } },
+      {
+        $group: {
+          _id: '$_cleanPhone',
+          latestOrderId: { $first: '$_id' },
+          allOrderIds: { $push: '$_id' },
+          latestDeliveredAt: { $first: '$_sortDate' },
+          totalAmount: { $sum: { $ifNull: ['$sub_total', 0] } }
+        }
+      },
+      { $sort: { latestDeliveredAt: -1 } },
+      ...(dateMatchStage ? [{ $match: { latestDeliveredAt: dateMatchStage._sortDate } }] : []),
+      {
+        $facet: {
+          metadata: [{ $count: 'total' }],
+          data: [{ $skip: skip }, { $limit: limitNum }]
+        }
+      }
+    ]);
+
+    const facet = aggRes[0] || { metadata: [], data: [] };
+    total = facet.metadata[0]?.total || 0;
+    groupedMeta = facet.data || [];
+
+    if (groupedMeta.length === 0) {
+      return res.json(new ApiResponse(200, { data: [], total: 0, page: Number(page), per_page: limitNum }, 'Completed follow-ups fetched'));
+    }
+
+    const allGroupedOrderIds = groupedMeta.flatMap(g => g.allOrderIds);
+    orders = await Order.find({ _id: { $in: allGroupedOrderIds } })
       .select('-raw_response')
       .populate({ path: 'lead_id', select: 'assignedTo createdBy status problem note', populate: [{ path: 'assignedTo', select: 'name role' }, { path: 'createdBy', select: 'name role' }] })
-      .sort({ delivered_at: -1 }).skip(skip).limit(Number(per_page)).lean(),
-    Order.countDocuments(match),
-  ]);
+      .sort({ delivered_at: -1, status_updated_at: -1, createdAt: -1 })
+      .lean();
+  } else {
+    const [niOrders, niTotal] = await Promise.all([
+      Order.find(match)
+        .select('-raw_response')
+        .populate({ path: 'lead_id', select: 'assignedTo createdBy status problem note', populate: [{ path: 'assignedTo', select: 'name role' }, { path: 'createdBy', select: 'name role' }] })
+        .sort({ delivered_at: -1 }).skip(skip).limit(limitNum).lean(),
+      Order.countDocuments(match),
+    ]);
+    orders = niOrders;
+    total = niTotal;
+  }
 
   if (!orders || orders.length === 0) {
-    return res.json(new ApiResponse(200, { data: [], total: 0, page: Number(page), per_page: Number(per_page) }, 'Completed follow-ups fetched'));
+    return res.json(new ApiResponse(200, { data: [], total: 0, page: Number(page), per_page: limitNum }, 'Completed follow-ups fetched'));
   }
 
   const orderIds = orders.map(o => o._id);
+  const allCleanPhones = [...new Set(
+    orders.map(o => String(o.billing_phone || '').replace(/\D/g, '').slice(-10)).filter(p => p.length === 10)
+  )];
+  const allPhoneVariants = allCleanPhones.flatMap(p => [p, `+91${p}`, `91${p}`, `0${p}`, `+91 ${p}`, `+91-${p}`]);
+
   const unlinkedPhones = orders
     .filter(o => !o.lead_id)
     .map(o => String(o.billing_phone || '').replace(/\D/g, '').slice(-10))
@@ -3476,12 +3591,19 @@ export const getCompletedFollowUps = catchAsync(async (req, res) => {
   const uniqueUnlinkedPhones = [...new Set(unlinkedPhones)];
   const unlinkedPhoneVariants = uniqueUnlinkedPhones.flatMap(p => [p, `+91${p}`, `91${p}`, `0${p}`]);
 
-  const [allFollowups, unlinkedLeads, kitMap] = await Promise.all([
+  const [allFollowups, unlinkedLeads, kitMap, newerOrders] = await Promise.all([
     Followup.find({ order_id: { $in: orderIds } }).sort({ followup_number: 1 }).lean(),
     uniqueUnlinkedPhones.length > 0
       ? Lead.find({ phone: { $in: unlinkedPhoneVariants } }).select('_id phone problem').lean()
       : [],
-    getKitNumbersMap(orders, Order)
+    getKitNumbersMap(orders, Order),
+    (!isNotInterestedTab && allPhoneVariants.length > 0)
+      ? Order.find({
+          platform: 'shipmaxx',
+          billing_phone: { $in: allPhoneVariants },
+          status: { $not: /^(cancelled|canceled|sc)$/i },
+        }).select('_id order_id awb_code billing_phone status sub_total order_items createdAt delivered_at status_updated_at sent_to_verification').sort({ createdAt: -1 }).lean()
+      : []
   ]);
 
   const fuMap = {};
@@ -3500,33 +3622,145 @@ export const getCompletedFollowUps = catchAsync(async (req, res) => {
   const linkedLeadIds = orders.map(o => o.lead_id?._id).filter(Boolean);
   const allLeadIds = [...linkedLeadIds, ...unlinkedLeads.map(l => l._id)];
 
-  const verifications = allLeadIds.length > 0
-    ? await Verification.find({ lead: { $in: allLeadIds } }).select('lead problem notes createdAt').sort({ createdAt: -1 }).lean()
+  const verifications = (allLeadIds.length > 0 || allPhoneVariants.length > 0)
+    ? await Verification.find({
+        isDeleted: { $ne: true },
+        status: { $ne: 'rejected' },
+        $or: [
+          ...(allLeadIds.length > 0 ? [{ lead: { $in: allLeadIds } }] : []),
+          ...(allPhoneVariants.length > 0 ? [{ phone: { $in: allPhoneVariants } }] : [])
+        ]
+      }).select('lead phone problem notes status createdAt').sort({ createdAt: -1 }).lean()
     : [];
 
   const verifMap = {};
+  const verifPhoneMap = {};
   for (const v of verifications) {
-    const lId = String(v.lead);
-    if (!verifMap[lId]) verifMap[lId] = v; // keep the latest one
+    if (v.lead) {
+      const lId = String(v.lead);
+      if (!verifMap[lId]) verifMap[lId] = v;
+    }
+    if (v.phone) {
+      const p10 = String(v.phone).replace(/\D/g, '').slice(-10);
+      if (p10 && !verifPhoneMap[p10]) verifPhoneMap[p10] = v;
+    }
   }
 
+  const newerOrdersByPhone = {};
+  for (const no of newerOrders) {
+    const p10 = String(no.billing_phone || '').replace(/\D/g, '').slice(-10);
+    if (p10) {
+      if (!newerOrdersByPhone[p10]) newerOrdersByPhone[p10] = [];
+      newerOrdersByPhone[p10].push(no);
+    }
+  }
+
+  const enrichedById = {};
   const enriched = orders.map(o => {
     let lId = o.lead_id?._id;
-    if (!lId) {
-      const cleanPhone = String(o.billing_phone || '').replace(/\D/g, '').slice(-10);
+    const cleanPhone = String(o.billing_phone || '').replace(/\D/g, '').slice(-10);
+    if (!lId && cleanPhone) {
       const matchedLead = unlinkedLeadMap[cleanPhone];
       if (matchedLead) lId = matchedLead._id;
     }
-    const verif = lId ? verifMap[String(lId)] : null;
-    return {
+    const verif = (lId ? verifMap[String(lId)] : null) || (cleanPhone ? verifPhoneMap[cleanPhone] : null) || null;
+    const item = {
       ...o,
+      department: o.department || detectOrderDepartment(o),
       followups: fuMap[String(o._id)] || [],
       verification_problem: verif?.problem || '',
       verification_notes: (verif?.notes || []).map(n => n.text).join('\n') || '',
       kit_number: kitMap[String(o._id)] || 1
     };
+    enrichedById[String(o._id)] = item;
+    return item;
   });
-  res.json(new ApiResponse(200, { data: enriched, total, page: Number(page), per_page: Number(per_page) }, 'Completed follow-ups fetched'));
+
+  if (!isNotInterestedTab && groupedMeta) {
+    const mergedData = groupedMeta.map(g => {
+      const groupOrders = g.allOrderIds
+        .map(id => enrichedById[String(id)])
+        .filter(Boolean)
+        .sort((a, b) => new Date(b.delivered_at || b.status_updated_at || b.createdAt || 0) - new Date(a.delivered_at || a.status_updated_at || a.createdAt || 0));
+
+      const primary = groupOrders[0];
+      if (!primary) return null;
+
+      const cleanPhone = String(primary.billing_phone || '').replace(/\D/g, '').slice(-10);
+      const latestDelDate = new Date(primary.delivered_at || primary.status_updated_at || primary.createdAt || 0);
+      const groupIdSet = new Set(groupOrders.map(go => String(go._id)));
+
+      // Check if a newer order exists after the latest delivered order
+      const candidateNewer = (newerOrdersByPhone[cleanPhone] || []).filter(no => {
+        if (groupIdSet.has(String(no._id))) return false;
+        const noDate = new Date(no.createdAt || 0);
+        return noDate > latestDelDate;
+      });
+
+      const latestNewOrder = candidateNewer[0] || null;
+      const lId = primary.lead_id?._id ? String(primary.lead_id._id) : (unlinkedLeadMap[cleanPhone]?._id ? String(unlinkedLeadMap[cleanPhone]._id) : null);
+      const latestVerif = (lId ? verifMap[lId] : null) || (cleanPhone ? verifPhoneMap[cleanPhone] : null) || null;
+      const hasNewerVerif = latestVerif && new Date(latestVerif.createdAt) > latestDelDate;
+
+      let rebook_info = { status: 'not_booked', label: 'Not Booked Yet', booked: false };
+      if (latestNewOrder) {
+        const st = String(latestNewOrder.status || '').toUpperCase();
+        if (['DELIVERED', 'DEL'].includes(st)) {
+          rebook_info = {
+            status: 'delivered',
+            label: 'Re-Order Delivered',
+            booked: true,
+            order_id: latestNewOrder.order_id,
+            awb_code: latestNewOrder.awb_code,
+            order_status: latestNewOrder.status,
+            booked_at: latestNewOrder.createdAt,
+            sub_total: latestNewOrder.sub_total,
+          };
+        } else if (['IN_TRANSIT', 'OUT_FOR_DELIVERY', 'PICKUP_DONE', 'PICKUP_SCHEDULED', 'SHIPMENT_BOOKED', 'UNDELIVERED'].includes(st)) {
+          rebook_info = {
+            status: 'in_transit',
+            label: `Re-Order ${st.replace(/_/g, ' ')}`,
+            booked: true,
+            order_id: latestNewOrder.order_id,
+            awb_code: latestNewOrder.awb_code,
+            order_status: latestNewOrder.status,
+            booked_at: latestNewOrder.createdAt,
+            sub_total: latestNewOrder.sub_total,
+          };
+        } else {
+          rebook_info = {
+            status: 'booked',
+            label: 'Re-Order Booked',
+            booked: true,
+            order_id: latestNewOrder.order_id,
+            awb_code: latestNewOrder.awb_code,
+            order_status: latestNewOrder.status,
+            booked_at: latestNewOrder.createdAt,
+            sub_total: latestNewOrder.sub_total,
+          };
+        }
+      } else if (primary.sent_to_verification || hasNewerVerif) {
+        rebook_info = {
+          status: 'verification',
+          label: hasNewerVerif && latestVerif.status ? `Verification (${latestVerif.status})` : 'Sent to Verification',
+          booked: true,
+          booked_at: latestVerif?.createdAt || primary.updatedAt,
+        };
+      }
+
+      return {
+        ...primary,
+        total_kits: Math.max(groupOrders.length, primary.kit_number || 1),
+        total_amount: g.totalAmount || groupOrders.reduce((s, o) => s + (Number(o.sub_total) || 0), 0),
+        merged_orders: [...groupOrders].sort((a, b) => (a.kit_number || 1) - (b.kit_number || 1)),
+        rebook_info,
+      };
+    }).filter(Boolean);
+
+    return res.json(new ApiResponse(200, { data: mergedData, total, page: Number(page), per_page: limitNum }, 'Completed follow-ups fetched'));
+  }
+
+  res.json(new ApiResponse(200, { data: enriched, total, page: Number(page), per_page: limitNum }, 'Completed follow-ups fetched'));
 });
 
 export const addFollowUp = catchAsync(async (req, res) => {
