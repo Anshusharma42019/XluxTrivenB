@@ -32,12 +32,15 @@ router.get('/', auth('admin', 'manager', 'sales', 'support'), departmentFilter, 
         query.createdAt = { $gte: new Date(now.getFullYear(), now.getMonth(), 1) };
       }
     }
+    const parsedYear = parseInt(req.query.year);
+    const yr = !Number.isNaN(parsedYear) ? parsedYear : new Date().getFullYear();
     if (req.query.month !== undefined && req.query.month !== '' && req.query.month !== 'all') {
       const m = parseInt(req.query.month);
       if (!Number.isNaN(m)) {
-        const now = new Date();
-        query.createdAt = { $gte: new Date(now.getFullYear(), m, 1), $lt: new Date(now.getFullYear(), m + 1, 1) };
+        query.createdAt = { $gte: new Date(yr, m, 1), $lt: new Date(yr, m + 1, 1) };
       }
+    } else if (req.query.year !== undefined && req.query.year !== '' && req.query.year !== 'all' && !Number.isNaN(parsedYear)) {
+      query.createdAt = { $gte: new Date(yr, 0, 1), $lt: new Date(yr + 1, 0, 1) };
     }
     const limitVal = req.query.month === 'all' && !req.query.limit ? 0 : (parseInt(req.query.limit) || 200);
     const records = await CallAgain.find(query)

@@ -63,5 +63,6 @@ export const getLeads = {
     dateTo: z.string().optional(),
     department: z.string().optional(),
     month: z.string().optional(),
+    year: z.string().optional(),
   }),
 };

@@ -540,10 +540,17 @@ export const getLeads = async (filter, options, userRole, userId, userDepartment
     }
   }
 
-  if (filter.month !== undefined && filter.month !== null && filter.month !== '' && !filter.dateFrom && !filter.dateTo) {
-    const m = parseInt(filter.month);
-    const yr = new Date().getFullYear();
-    query.createdAt = { $gte: new Date(yr, m, 1), $lt: new Date(yr, m + 1, 1) };
+  if (!filter.dateFrom && !filter.dateTo) {
+    const parsedYear = parseInt(filter.year);
+    const yr = !Number.isNaN(parsedYear) ? parsedYear : new Date().getFullYear();
+    if (filter.month !== undefined && filter.month !== null && filter.month !== '' && filter.month !== 'all') {
+      const m = parseInt(filter.month);
+      if (!Number.isNaN(m)) {
+        query.createdAt = { $gte: new Date(yr, m, 1), $lt: new Date(yr, m + 1, 1) };
+      }
+    } else if (filter.year !== undefined && filter.year !== null && filter.year !== '' && filter.year !== 'all' && !Number.isNaN(parsedYear)) {
+      query.createdAt = { $gte: new Date(yr, 0, 1), $lt: new Date(yr + 1, 0, 1) };
+    }
   }
 
   const page = parseInt(options.page) || 1;
